@@ -274,6 +274,19 @@ pub fn inspect_slot(slot: u64) -> Option<(ObjectType, u8)> {
     }
 }
 
+/// Derive `src_slot` into an explicit empty `dst_slot` with attenuated `rights` and `badge`.
+pub fn cap_derive_into(dst_slot: u64, src_slot: u64, cap_rights: u32, badge: u64) -> bool {
+    #[cfg(target_os = "silica")]
+    {
+        unsafe { ffi::__silica_sys_native_cap_derive(dst_slot, src_slot, cap_rights, badge) == 0 }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (dst_slot, src_slot, cap_rights, badge);
+        false
+    }
+}
+
 /// Owned CapSpace slot (implements `silica_idl_rt::Capability`); deletes & releases on Drop.
 #[derive(Debug)]
 pub struct CapHandle {

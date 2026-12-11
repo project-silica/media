@@ -110,7 +110,10 @@ impl MediaServer {
     fn new() -> Self {
         let shared = Arc::new((Mutex::new(SharedState { session: None }), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
-        thread::spawn(move || decode_worker(worker_shared));
+        let _ = thread::Builder::new()
+            .name("media-decode".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || decode_worker(worker_shared));
         Self { shared }
     }
 }
