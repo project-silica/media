@@ -130,6 +130,7 @@ enum DemuxerState {
         units: Vec<Vec<u8>>,
         idx: usize,
     },
+    SingleFrameEos,
 }
 
 /// Complete bounded media demuxer & multi-codec decoder pipeline.
@@ -182,17 +183,46 @@ impl MediaPipeline {
         self.demux = None;
         self.info = DiscoveredStream::default();
 
-        // 1. Check for standard IVF container (`DKIF`).
+        // 1. Check for AVIF still image (`ftyp` box with `avif` / `avis` brand).
+        if looks_like_avif(&data) {
+            let img = crate::av1::decode_avif(&data)?;
+            if img.width > self.max_width || img.height > self.max_height {
+                return Err("AVIF dimensions exceed bounds");
+            }
+            self.info = DiscoveredStream {
+                video_codec: VideoKind::Av1,
+                audio_codec: AudioKind::None,
+                width: img.width,
+                height: img.height,
+                fps_num: 1,
+                fps_den: 1,
+                audio_sample_rate_hz: 0,
+                audio_channels: 0,
+                duration_us: 0,
+            };
+            self.pending_outputs.push(DecodedOutput::Video {
+                pts_us: 0,
+                width: img.width,
+                height: img.height,
+                stride: img.width * 4,
+                pixel_format: PixelFmt::Bgra8888,
+                pixels: img.bgra,
+            });
+            self.demux = Some(DemuxerState::SingleFrameEos);
+            return Ok(self.info);
+        }
+
+        // 2. Check for standard IVF container (`DKIF`).
         if data.len() >= 32 && &data[0..4] == b"DKIF" {
             return self.open_ivf(data);
         }
 
-        // 2. Check for raw Annex-B H.264 stream (`00 00 00 01` or `00 00 01`).
+        // 3. Check for raw Annex-B H.264 stream (`00 00 00 01` or `00 00 01`).
         if looks_like_raw_annexb(&data) {
             return self.open_annexb(&data);
         }
 
-        // 3. Probe MP4/ISOBMFF, WebM/MKV, Ogg, MP3, FLAC, WAV via real Symphonia 0.6.1 + Opus.
+        // 4. Probe MP4/ISOBMFF, WebM/MKV, Ogg, MP3, FLAC, WAV via real Symphonia 0.6.1 + Opus.
         self.open_symphonia(data)
     }
 
@@ -393,6 +423,7 @@ impl MediaPipeline {
                 *idx = 0;
                 Ok(0)
             }
+            DemuxerState::SingleFrameEos => Ok(0),
         }
     }
 
@@ -441,6 +472,9 @@ impl MediaPipeline {
                     if !self.pending_outputs.is_empty() {
                         break self.pending_outputs.remove(0);
                     }
+                }
+                DemuxerState::SingleFrameEos => {
+                    break DecodedOutput::EndOfStream;
                 }
                 DemuxerState::Symphonia {
                     format,
@@ -600,6 +634,28 @@ fn classify_audio_codec(id: symphonia::core::codecs::audio::AudioCodecId) -> Aud
         CODEC_ID_FLAC => AudioKind::Flac,
         _ => AudioKind::Pcm,
     }
+}
+
+fn looks_like_avif(data: &[u8]) -> bool {
+    if data.len() < 16 || &data[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if box_len < 12 || box_len > data.len() {
+        return false;
+    }
+    let major = &data[8..12];
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    let mut off = 16;
+    while off + 4 <= box_len {
+        if &data[off..off + 4] == b"avif" || &data[off..off + 4] == b"avis" {
+            return true;
+        }
+        off += 4;
+    }
+    false
 }
 
 fn looks_like_raw_annexb(data: &[u8]) -> bool {
