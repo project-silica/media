@@ -1,0 +1,22 @@
+[package]
+name = "media-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+media-core = { path = "../crates/media-core" }
+media-ring = { path = "../crates/media-ring" }
+
+[[bin]]
+name = "demux_and_avif"
+path = "fuzz_targets/demux_and_avif.rs"
+test = false
+doc = false
+bench = false

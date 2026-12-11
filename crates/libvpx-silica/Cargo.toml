@@ -1,0 +1,9 @@
+[package]
+name = "libvpx-silica"
+version.workspace = true
+edition.workspace = true
+license = "BSD-3-Clause"
+description = "Real upstream Google libvpx (VP8 + VP9 decoder-only) static C build and safe Rust wrapper for host and x86_64-unknown-silica."
+
+[dependencies]
+libc = "0.2"

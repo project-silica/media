@@ -1,0 +1,13 @@
+[package]
+name = "media-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-OS Silica QEMU verification harness for isolated media-decoder (codecs, zero-authority confinement, hostile streams, fault recovery)."
+
+[dependencies]
+media-core = { path = "../media-core" }
+media-ring = { path = "../media-ring" }
+silica-idl-rt = { path = "../../../idl/rt" }
+silica-native = { path = "../silica-native" }
+silica-protocols = { path = "../../../system/protocols" }

@@ -1,0 +1,8 @@
+[workspace]
+
+[package]
+name = "pack-media"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Packs media-decoder ELFs and test media vectors into a simple SMPC archive for Silica QEMU verification."

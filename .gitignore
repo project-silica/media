@@ -1,0 +1,5 @@
+/target/
+/tools/pack-media/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/

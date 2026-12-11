@@ -1,0 +1,6 @@
+[package]
+name = "media-ring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared-memory SPSC rings, triple-buffered video pool, YUV->BGRA/NV12 conversion, and 48 kHz stereo PCM resampler for Silica media."

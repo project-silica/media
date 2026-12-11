@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/silica-native",
+    "crates/media-ring",
+    "crates/libvpx-silica",
+    "crates/media-core",
+    "crates/media-decoder",
+    "crates/media-check",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[patch.crates-io]
+libc = { path = "../mlibc/crates/libc" }
+openh264-sys2 = { path = "patches/openh264-sys2" }
+
+[patch."https://github.com/project-silica/idl"]
+silica-idl-rt = { path = "../idl/rt" }
+silica-idlc = { path = "../idl/idlc" }
+
+[patch."https://github.com/project-silica/kernel"]
+libsys = { path = "../kernel/libsys" }
+silica-abi = { path = "../kernel/abi" }
+silica-formats = { path = "../kernel/formats" }
+
+[patch."https://github.com/project-silica/system"]
+silica-protocols = { path = "../system/protocols" }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false

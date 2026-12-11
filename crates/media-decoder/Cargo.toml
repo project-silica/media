@@ -1,0 +1,18 @@
+[package]
+name = "media-decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated zero-authority Silica media decoder process serving silica.media.Session."
+
+[features]
+default = []
+# Harness-only hook (Move #5): allows media-check to test kernel fault-message delivery and O(1) Untyped reclamation.
+fault-hook = []
+
+[dependencies]
+media-core = { path = "../media-core" }
+media-ring = { path = "../media-ring" }
+silica-idl-rt = { path = "../../../idl/rt" }
+silica-native = { path = "../silica-native" }
+silica-protocols = { path = "../../../system/protocols" }
