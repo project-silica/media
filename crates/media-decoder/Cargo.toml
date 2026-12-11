@@ -14,5 +14,5 @@ fault-hook = []
 media-core = { path = "../media-core" }
 media-ring = { path = "../media-ring" }
 silica-idl-rt = { path = "../../../idl/rt" }
-silica-native = { path = "../silica-native" }
+silica-native = { path = "../../../system/native" }
 silica-protocols = { path = "../../../system/protocols" }
