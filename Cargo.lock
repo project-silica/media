@@ -372,9 +372,10 @@ version = "0.0.0"
 
 [[package]]
 name = "silica-native"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
+ "silica-shm",
 ]
 
 [[package]]
@@ -384,6 +385,10 @@ dependencies = [
  "silica-idl-rt",
  "silica-idlc",
 ]
+
+[[package]]
+name = "silica-shm"
+version = "0.0.0"
 
 [[package]]
 name = "smallvec"

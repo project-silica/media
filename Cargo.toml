@@ -1,7 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/silica-native",
     "crates/media-ring",
     "crates/libvpx-silica",
     "crates/media-core",

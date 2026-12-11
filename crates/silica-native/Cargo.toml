@@ -1,9 +1,0 @@
-[package]
-name = "silica-native"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Safe Rust std bridge over Silica's native mlibc capability, IPC, shared-frame, and child-process ABI."
-
-[dependencies]
-silica-idl-rt = { path = "../../../idl/rt" }
