@@ -3,14 +3,15 @@ name = "media-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Bounded multi-codec demuxer and decoder core (AV1/rav1d, VP8/VP9/libvpx, H.264/openh264, Opus/AAC/Vorbis/MP3/FLAC/symphonia, AVIF)."
+description = "Bounded multi-codec streaming demuxer, decoder, and real-time encoder core (AV1/rav1d, VP8/VP9/libvpx, H.264/openh264, Opus/libopus+symphonia, AAC/Vorbis/MP3/FLAC, tiled/alpha/animated AVIF)."
 
 [dependencies]
 libc = "0.2"
+libopus-silica = { path = "../libopus-silica" }
 libvpx-silica = { path = "../libvpx-silica" }
 media-ring = { path = "../media-ring" }
 openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
-rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16", "asm"] }
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "mkv", "ogg", "wav", "aac", "flac", "mp3", "pcm", "vorbis", "exp-video-codecs"] }
 symphonia-core = { version = "0.6.1", features = ["exp-video-codecs"] }
 symphonia-opus = "0.1.3"

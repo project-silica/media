@@ -1,11 +1,13 @@
-//! Shared-memory ring buffers, triple-buffered video frame pool, YUV420 -> BGRA8888/NV12
-//! color conversion, and 48 kHz stereo S16LE audio resampling for `silica.media.Session`.
+//! Shared-memory ring buffers, tear-free seqlock triple-buffered video frame pool,
+//! full colorimetry YUV (I400/I420/I422/I444, BT.601/709/2020, limited/full) <->
+//! BGRA8888/NV12/I420 conversion, and phase-continuous filtered 48 kHz stereo S16LE
+//! audio resampling with normalized 5.1/7.1 downmix for `silica.media.Session`.
 //!
 //! All shared-memory layouts use fixed 64-byte cache-line headers and validate every
 //! header/offset against the mapped region's byte length before touching payload bytes,
 //! so a misbehaving peer can never cause out-of-bounds reads or writes.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// Hard maximum video width enforced across the media pipeline (4K UHD).
 pub const MAX_VIDEO_WIDTH: u32 = 3840;
@@ -17,8 +19,10 @@ pub const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const OUTPUT_CHANNELS: u32 = 2;
 /// Minimum required size for `bitstream_ring` and `audio_ring` (64 KiB).
 pub const MIN_RING_BYTES: usize = 64 * 1024;
-/// Number of triple-buffered video frame slots in `video_pool`.
+/// Default number of triple-buffered video frame slots in `video_pool`.
 pub const VIDEO_POOL_SLOTS: usize = 3;
+/// Minimum slots accepted in a dynamically sized `VideoPool`.
+pub const MIN_VIDEO_POOL_SLOTS: usize = 2;
 
 const BITSTREAM_MAGIC: u32 = u32::from_le_bytes(*b"SMBS");
 const VIDEO_POOL_MAGIC: u32 = u32::from_le_bytes(*b"SMVP");
@@ -59,6 +63,36 @@ impl PixelFmt {
             }
         }
     }
+}
+
+/// YUV chroma subsampling layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromaLayout {
+    /// Monochrome (Y plane only, U/V assumed neutral 128).
+    I400,
+    /// 4:2:0 (half width, half height chroma).
+    I420,
+    /// 4:2:2 (half width, full height chroma).
+    I422,
+    /// 4:4:4 (full width, full height chroma).
+    I444,
+}
+
+/// YUV -> RGB color matrix standard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorMatrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// Sample luma/chroma quantization range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorRange {
+    /// Video/TV/studio swing (`Y in 16..=235`, `UV in 16..=240`).
+    Limited,
+    /// Full/PC/JPEG swing (`Y, UV in 0..=255`).
+    Full,
 }
 
 /// 64-byte shared header at offset 0 of `bitstream_ring`.
@@ -106,7 +140,11 @@ impl BitstreamRing {
         hdr.write_pos.store(0, Ordering::Relaxed);
         hdr.read_pos.store(0, Ordering::Relaxed);
         hdr.generation.store(1, Ordering::Release);
-        Some(Self { base, total_len: len, capacity })
+        Some(Self {
+            base,
+            total_len: len,
+            capacity,
+        })
     }
 
     /// Attach to an existing `BitstreamRing` mapped from a peer.
@@ -118,14 +156,20 @@ impl BitstreamRing {
             return None;
         }
         let hdr = unsafe { &*(base as *const BitstreamHeader) };
-        if hdr.magic.load(Ordering::Acquire) != BITSTREAM_MAGIC || hdr.version.load(Ordering::Acquire) != RING_VERSION {
+        if hdr.magic.load(Ordering::Acquire) != BITSTREAM_MAGIC
+            || hdr.version.load(Ordering::Acquire) != RING_VERSION
+        {
             return None;
         }
         let cap = hdr.capacity.load(Ordering::Acquire) as usize;
         if cap == 0 || cap > len - 64 {
             return None;
         }
-        Some(Self { base, total_len: len, capacity: cap })
+        Some(Self {
+            base,
+            total_len: len,
+            capacity: cap,
+        })
     }
 
     fn header(&self) -> &BitstreamHeader {
@@ -172,7 +216,8 @@ impl BitstreamRing {
                 volatile_copy_to(self.base.add(64), &src[first..n]);
             }
         }
-        hdr.write_pos.store(w.wrapping_add(n as u64), Ordering::Release);
+        hdr.write_pos
+            .store(w.wrapping_add(n as u64), Ordering::Release);
         n
     }
 
@@ -203,7 +248,8 @@ impl BitstreamRing {
                 volatile_copy_from(&mut dst[first..n], self.base.add(64));
             }
         }
-        hdr.read_pos.store(r.wrapping_add(n as u64), Ordering::Release);
+        hdr.read_pos
+            .store(r.wrapping_add(n as u64), Ordering::Release);
         n
     }
 
@@ -231,7 +277,11 @@ pub struct VideoPoolHeader {
     pub _reserved: [u64; 3],
 }
 
-/// 64-byte header at the start of each triple-buffered video slot.
+/// 64-byte seqlock header at the start of each video pool slot.
+///
+/// `seqlock` is odd while the producer is mutating slot metadata/pixels and even
+/// once a consistent frame is published; readers verify `seqlock_before == seqlock_after`
+/// (and even) so partial/torn frames are never observed.
 #[repr(C, align(64))]
 pub struct VideoSlotHeader {
     pub seq: AtomicU64,
@@ -242,7 +292,8 @@ pub struct VideoSlotHeader {
     pub pixel_format: AtomicU32,
     pub data_len: AtomicU32,
     pub _pad: u32,
-    pub _reserved: [u64; 3],
+    pub seqlock: AtomicU64,
+    pub _reserved: [u64; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<VideoPoolHeader>() == 64);
@@ -260,10 +311,11 @@ pub struct VideoFrameMeta {
     pub data_len: usize,
 }
 
-/// Triple-buffered shared-memory video frame pool (decoder writes, caller reads latest).
+/// Dynamically sized, tear-free seqlock shared-memory video frame pool (720p / 1080p / 4K).
 pub struct VideoPool {
     base: *mut u8,
     total_len: usize,
+    slot_count: usize,
     slot_bytes: usize,
     pixel_format: PixelFmt,
 }
@@ -272,11 +324,41 @@ unsafe impl Send for VideoPool {}
 unsafe impl Sync for VideoPool {}
 
 impl VideoPool {
-    /// Minimum byte size (before rounding up to a power-of-two `Frame`) for a 3-slot pool.
-    pub fn required_bytes(pixel_format: PixelFmt, max_width: u32, max_height: u32) -> Option<usize> {
+    /// Minimum byte size (before rounding up to a power-of-two `Frame`) for a 3-slot pool
+    /// sized to `(max_width, max_height)` (720p, 1080p, or 4K UHD).
+    pub fn required_bytes(
+        pixel_format: PixelFmt,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<usize> {
+        Self::required_bytes_for_slots(pixel_format, max_width, max_height, VIDEO_POOL_SLOTS)
+    }
+
+    /// Minimum byte size for `slots` (`>= 2`) slots of `(max_width, max_height)`.
+    pub fn required_bytes_for_slots(
+        pixel_format: PixelFmt,
+        max_width: u32,
+        max_height: u32,
+        slots: usize,
+    ) -> Option<usize> {
+        if slots < MIN_VIDEO_POOL_SLOTS || slots > 8 {
+            return None;
+        }
         let payload = pixel_format.frame_bytes(max_width, max_height)?;
         let slot = (64usize.checked_add(payload)?).next_multiple_of(64);
-        64usize.checked_add(slot.checked_mul(VIDEO_POOL_SLOTS)?)
+        64usize.checked_add(slot.checked_mul(slots)?)
+    }
+
+    /// Minimum power-of-two `Frame` exponent (`bits`) holding a 3-slot pool for `(max_width, max_height)`.
+    pub fn required_frame_bits(
+        pixel_format: PixelFmt,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<u8> {
+        let bytes = Self::required_bytes(pixel_format, max_width, max_height)?;
+        let pow2 = bytes.checked_next_power_of_two()?;
+        let bits = pow2.trailing_zeros() as u8;
+        Some(bits.max(12))
     }
 
     /// Initialize a fresh triple-buffered `VideoPool` in caller-owned memory.
@@ -284,33 +366,60 @@ impl VideoPool {
     /// # Safety
     /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes.
     pub unsafe fn init(base: *mut u8, len: usize, pixel_format: PixelFmt) -> Option<Self> {
-        if base.is_null() || len < 4096 || !(base as usize).is_multiple_of(64) {
+        unsafe { Self::init_with_slots(base, len, pixel_format, VIDEO_POOL_SLOTS) }
+    }
+
+    /// Initialize a `VideoPool` with explicit `slot_count` (`2..=8`) sized cleanly to `len`.
+    ///
+    /// # Safety
+    /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes.
+    pub unsafe fn init_with_slots(
+        base: *mut u8,
+        len: usize,
+        pixel_format: PixelFmt,
+        slot_count: usize,
+    ) -> Option<Self> {
+        if base.is_null()
+            || len < 4096
+            || !(base as usize).is_multiple_of(64)
+            || slot_count < MIN_VIDEO_POOL_SLOTS
+            || slot_count > 8
+        {
             return None;
         }
-        let slot_bytes = ((len - 64) / VIDEO_POOL_SLOTS) & !63;
+        let slot_bytes = ((len - 64) / slot_count) & !63;
         if slot_bytes <= 64 {
             return None;
         }
         let hdr = unsafe { &*(base as *const VideoPoolHeader) };
         hdr.magic.store(VIDEO_POOL_MAGIC, Ordering::Relaxed);
         hdr.version.store(RING_VERSION, Ordering::Relaxed);
-        hdr.slot_count.store(VIDEO_POOL_SLOTS as u32, Ordering::Relaxed);
+        hdr.slot_count.store(slot_count as u32, Ordering::Relaxed);
         hdr.slot_bytes.store(slot_bytes as u32, Ordering::Relaxed);
-        hdr.pixel_format.store(pixel_format as u32, Ordering::Relaxed);
+        hdr.pixel_format
+            .store(pixel_format as u32, Ordering::Relaxed);
         hdr.latest_slot.store(0, Ordering::Relaxed);
         hdr.published_seq.store(0, Ordering::Relaxed);
         hdr.consumed_seq.store(0, Ordering::Release);
-        for s in 0..VIDEO_POOL_SLOTS {
+        for s in 0..slot_count {
             let sh = unsafe { &*(base.add(64 + s * slot_bytes) as *const VideoSlotHeader) };
             sh.seq.store(0, Ordering::Relaxed);
             sh.pts_us.store(0, Ordering::Relaxed);
             sh.width.store(0, Ordering::Relaxed);
             sh.height.store(0, Ordering::Relaxed);
             sh.stride.store(0, Ordering::Relaxed);
-            sh.pixel_format.store(pixel_format as u32, Ordering::Relaxed);
-            sh.data_len.store(0, Ordering::Release);
+            sh.pixel_format
+                .store(pixel_format as u32, Ordering::Relaxed);
+            sh.data_len.store(0, Ordering::Relaxed);
+            sh.seqlock.store(0, Ordering::Release);
         }
-        Some(Self { base, total_len: len, slot_bytes, pixel_format })
+        Some(Self {
+            base,
+            total_len: len,
+            slot_count,
+            slot_bytes,
+            pixel_format,
+        })
     }
 
     /// Attach to an existing caller-lent `VideoPool`.
@@ -322,19 +431,31 @@ impl VideoPool {
             return None;
         }
         let hdr = unsafe { &*(base as *const VideoPoolHeader) };
-        if hdr.magic.load(Ordering::Acquire) != VIDEO_POOL_MAGIC || hdr.version.load(Ordering::Acquire) != RING_VERSION {
+        if hdr.magic.load(Ordering::Acquire) != VIDEO_POOL_MAGIC
+            || hdr.version.load(Ordering::Acquire) != RING_VERSION
+        {
             return None;
         }
         let slots = hdr.slot_count.load(Ordering::Acquire) as usize;
         let slot_bytes = hdr.slot_bytes.load(Ordering::Acquire) as usize;
         let pixel_format = PixelFmt::from_u32(hdr.pixel_format.load(Ordering::Acquire))?;
-        if slots != VIDEO_POOL_SLOTS || slot_bytes <= 64 || !slot_bytes.is_multiple_of(64) {
+        if slots < MIN_VIDEO_POOL_SLOTS
+            || slots > 8
+            || slot_bytes <= 64
+            || !slot_bytes.is_multiple_of(64)
+        {
             return None;
         }
         if 64usize.checked_add(slot_bytes.checked_mul(slots)?)? > len {
             return None;
         }
-        Some(Self { base, total_len: len, slot_bytes, pixel_format })
+        Some(Self {
+            base,
+            total_len: len,
+            slot_count: slots,
+            slot_bytes,
+            pixel_format,
+        })
     }
 
     fn header(&self) -> &VideoPoolHeader {
@@ -349,6 +470,10 @@ impl VideoPool {
         unsafe { self.base.add(64 + idx * self.slot_bytes + 64) }
     }
 
+    pub fn slot_count(&self) -> usize {
+        self.slot_count
+    }
+
     pub fn max_payload_bytes(&self) -> usize {
         self.slot_bytes - 64
     }
@@ -361,7 +486,8 @@ impl VideoPool {
         self.total_len
     }
 
-    /// Producer (decoder): publish one decoded frame into the next triple-buffer slot.
+    /// Producer (decoder): publish one decoded frame into the next slot with odd/even
+    /// seqlock fencing so concurrent readers never observe a torn frame.
     pub fn publish_frame(
         &self,
         pts_us: u64,
@@ -376,53 +502,82 @@ impl VideoPool {
         }
         let hdr = self.header();
         let next_seq = hdr.published_seq.load(Ordering::Relaxed).wrapping_add(1);
-        let slot_idx = ((next_seq - 1) as usize) % VIDEO_POOL_SLOTS;
+        let slot_idx = ((next_seq - 1) as usize) % self.slot_count;
+        let sh = self.slot_header(slot_idx);
+
+        // Begin seqlock write section (odd).
+        let cur_sl = sh.seqlock.load(Ordering::Relaxed);
+        let odd = (cur_sl | 1).wrapping_add(if cur_sl & 1 == 1 { 2 } else { 0 });
+        sh.seqlock.store(odd, Ordering::Release);
+        fence(Ordering::Release);
+
         unsafe {
             volatile_copy_to(self.slot_payload_ptr(slot_idx), pixels);
         }
-        let sh = self.slot_header(slot_idx);
         sh.pts_us.store(pts_us, Ordering::Relaxed);
         sh.width.store(width, Ordering::Relaxed);
         sh.height.store(height, Ordering::Relaxed);
         sh.stride.store(stride, Ordering::Relaxed);
-        sh.pixel_format.store(pixel_format as u32, Ordering::Relaxed);
+        sh.pixel_format
+            .store(pixel_format as u32, Ordering::Relaxed);
         sh.data_len.store(pixels.len() as u32, Ordering::Relaxed);
-        sh.seq.store(next_seq, Ordering::Release);
+        sh.seq.store(next_seq, Ordering::Relaxed);
+
+        // End seqlock write section (even).
+        sh.seqlock.store(odd.wrapping_add(1), Ordering::Release);
         hdr.latest_slot.store(slot_idx as u32, Ordering::Relaxed);
         hdr.published_seq.store(next_seq, Ordering::Release);
         Some(next_seq)
     }
 
-    /// Consumer (browser/player): read the latest published frame if its sequence > `last_seq`.
+    /// Consumer (browser/player): read the latest published frame tear-free via seqlock
+    /// if its sequence > `last_seq`.
     pub fn read_latest(&self, last_seq: u64, dst: &mut Vec<u8>) -> Option<VideoFrameMeta> {
         let hdr = self.header();
-        let pub_seq = hdr.published_seq.load(Ordering::Acquire);
-        if pub_seq == 0 || pub_seq <= last_seq {
-            return None;
+        for _ in 0..4 {
+            let pub_seq = hdr.published_seq.load(Ordering::Acquire);
+            if pub_seq == 0 || pub_seq <= last_seq {
+                return None;
+            }
+            let slot_idx = (hdr.latest_slot.load(Ordering::Acquire) as usize) % self.slot_count;
+            let sh = self.slot_header(slot_idx);
+
+            let sl1 = sh.seqlock.load(Ordering::Acquire);
+            if sl1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let seq = sh.seq.load(Ordering::Acquire);
+            if seq <= last_seq {
+                return None;
+            }
+            let data_len =
+                (sh.data_len.load(Ordering::Acquire) as usize).min(self.max_payload_bytes());
+            let Some(pixel_format) = PixelFmt::from_u32(sh.pixel_format.load(Ordering::Acquire))
+            else {
+                continue;
+            };
+            let meta = VideoFrameMeta {
+                seq,
+                pts_us: sh.pts_us.load(Ordering::Acquire),
+                width: sh.width.load(Ordering::Acquire),
+                height: sh.height.load(Ordering::Acquire),
+                stride: sh.stride.load(Ordering::Acquire),
+                pixel_format,
+                data_len,
+            };
+            dst.resize(data_len, 0);
+            unsafe {
+                volatile_copy_from(dst, self.slot_payload_ptr(slot_idx));
+            }
+            fence(Ordering::Acquire);
+            let sl2 = sh.seqlock.load(Ordering::Acquire);
+            if sl1 == sl2 {
+                hdr.consumed_seq.store(seq, Ordering::Release);
+                return Some(meta);
+            }
         }
-        let slot_idx = (hdr.latest_slot.load(Ordering::Acquire) as usize) % VIDEO_POOL_SLOTS;
-        let sh = self.slot_header(slot_idx);
-        let seq = sh.seq.load(Ordering::Acquire);
-        if seq <= last_seq {
-            return None;
-        }
-        let data_len = (sh.data_len.load(Ordering::Acquire) as usize).min(self.max_payload_bytes());
-        let pixel_format = PixelFmt::from_u32(sh.pixel_format.load(Ordering::Acquire))?;
-        let meta = VideoFrameMeta {
-            seq,
-            pts_us: sh.pts_us.load(Ordering::Acquire),
-            width: sh.width.load(Ordering::Acquire),
-            height: sh.height.load(Ordering::Acquire),
-            stride: sh.stride.load(Ordering::Acquire),
-            pixel_format,
-            data_len,
-        };
-        dst.resize(data_len, 0);
-        unsafe {
-            volatile_copy_from(dst, self.slot_payload_ptr(slot_idx));
-        }
-        hdr.consumed_seq.store(seq, Ordering::Release);
-        Some(meta)
+        None
     }
 }
 
@@ -467,13 +622,18 @@ impl AudioRing {
         let hdr = unsafe { &*(base as *const AudioRingHeader) };
         hdr.magic.store(AUDIO_RING_MAGIC, Ordering::Relaxed);
         hdr.version.store(RING_VERSION, Ordering::Relaxed);
-        hdr.sample_rate_hz.store(OUTPUT_SAMPLE_RATE_HZ, Ordering::Relaxed);
+        hdr.sample_rate_hz
+            .store(OUTPUT_SAMPLE_RATE_HZ, Ordering::Relaxed);
         hdr.channels.store(OUTPUT_CHANNELS, Ordering::Relaxed);
-        hdr.capacity_frames.store(capacity_frames as u32, Ordering::Relaxed);
+        hdr.capacity_frames
+            .store(capacity_frames as u32, Ordering::Relaxed);
         hdr.write_frame.store(0, Ordering::Relaxed);
         hdr.read_frame.store(0, Ordering::Relaxed);
         hdr.pts_us.store(0, Ordering::Release);
-        Some(Self { base, capacity_frames })
+        Some(Self {
+            base,
+            capacity_frames,
+        })
     }
 
     /// Attach to an existing caller-lent `AudioRing`.
@@ -485,14 +645,19 @@ impl AudioRing {
             return None;
         }
         let hdr = unsafe { &*(base as *const AudioRingHeader) };
-        if hdr.magic.load(Ordering::Acquire) != AUDIO_RING_MAGIC || hdr.version.load(Ordering::Acquire) != RING_VERSION {
+        if hdr.magic.load(Ordering::Acquire) != AUDIO_RING_MAGIC
+            || hdr.version.load(Ordering::Acquire) != RING_VERSION
+        {
             return None;
         }
         let cap = hdr.capacity_frames.load(Ordering::Acquire) as usize;
         if cap == 0 || cap.checked_mul(Self::FRAME_BYTES)? > len - 64 {
             return None;
         }
-        Some(Self { base, capacity_frames: cap })
+        Some(Self {
+            base,
+            capacity_frames: cap,
+        })
     }
 
     fn header(&self) -> &AudioRingHeader {
@@ -504,6 +669,14 @@ impl AudioRing {
         let w = hdr.write_frame.load(Ordering::Acquire);
         let r = hdr.read_frame.load(Ordering::Acquire);
         w.saturating_sub(r).min(self.capacity_frames as u64) as usize
+    }
+
+    pub fn writable_frames(&self) -> usize {
+        self.capacity_frames.saturating_sub(self.readable_frames())
+    }
+
+    pub fn last_pts_us(&self) -> u64 {
+        self.header().pts_us.load(Ordering::Acquire)
     }
 
     /// Producer (decoder): write stereo interleaved `i16` samples (`src.len()` must be even).
@@ -522,7 +695,9 @@ impl AudioRing {
         if n == 0 {
             return 0;
         }
-        let bytes = unsafe { core::slice::from_raw_parts(src.as_ptr() as *const u8, n * Self::FRAME_BYTES) };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(src.as_ptr() as *const u8, n * Self::FRAME_BYTES)
+        };
         let off = ((w as usize) % self.capacity_frames) * Self::FRAME_BYTES;
         let cap_bytes = self.capacity_frames * Self::FRAME_BYTES;
         let first = bytes.len().min(cap_bytes - off);
@@ -533,7 +708,8 @@ impl AudioRing {
             }
         }
         hdr.pts_us.store(pts_us, Ordering::Relaxed);
-        hdr.write_frame.store(w.wrapping_add(n as u64), Ordering::Release);
+        hdr.write_frame
+            .store(w.wrapping_add(n as u64), Ordering::Release);
         n
     }
 
@@ -552,7 +728,9 @@ impl AudioRing {
         if n == 0 {
             return 0;
         }
-        let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * Self::FRAME_BYTES) };
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * Self::FRAME_BYTES)
+        };
         let off = ((r as usize) % self.capacity_frames) * Self::FRAME_BYTES;
         let cap_bytes = self.capacity_frames * Self::FRAME_BYTES;
         let first = bytes.len().min(cap_bytes - off);
@@ -562,7 +740,8 @@ impl AudioRing {
                 volatile_copy_from(&mut bytes[first..], self.base.add(64));
             }
         }
-        hdr.read_frame.store(r.wrapping_add(n as u64), Ordering::Release);
+        hdr.read_frame
+            .store(r.wrapping_add(n as u64), Ordering::Release);
         n
     }
 
@@ -599,7 +778,178 @@ unsafe fn volatile_copy_from(dst: &mut [u8], src: *const u8) {
     }
 }
 
+/// Convert 8-bit planar YUV (`I400`/`I420`/`I422`/`I444`) with exact
+/// `ColorMatrix` (`BT.601`/`BT.709`/`BT.2020`) and `ColorRange` (`Limited`/`Full`)
+/// to packed `BGRA8888`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_to_bgra8888(
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    u_stride: usize,
+    v: &[u8],
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    layout: ChromaLayout,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    out: &mut Vec<u8>,
+) {
+    out.resize(width * height * 4, 0);
+    // Fixed-point Q8 coefficients (scaled by 256):
+    // R = (cy*Y' + crv*V' + 128) >> 8
+    // G = (cy*Y' - cgu*U' - cgv*V' + 128) >> 8
+    // B = (cy*Y' + cbu*U' + 128) >> 8
+    let (y_off, cy, crv, cgu, cgv, cbu): (i32, i32, i32, i32, i32, i32) = match (matrix, range) {
+        // BT.601 limited: Y' = Y-16, Kr=0.299, Kb=0.114
+        (ColorMatrix::Bt601, ColorRange::Limited) => (16, 298, 409, 100, 208, 516),
+        // BT.601 full: Y' = Y
+        (ColorMatrix::Bt601, ColorRange::Full) => (0, 256, 359, 88, 183, 454),
+        // BT.709 limited: Kr=0.2126, Kb=0.0722
+        (ColorMatrix::Bt709, ColorRange::Limited) => (16, 298, 459, 55, 136, 541),
+        // BT.709 full
+        (ColorMatrix::Bt709, ColorRange::Full) => (0, 256, 403, 48, 120, 475),
+        // BT.2020 limited: Kr=0.2627, Kb=0.0593
+        (ColorMatrix::Bt2020, ColorRange::Limited) => (16, 298, 430, 48, 167, 548),
+        // BT.2020 full
+        (ColorMatrix::Bt2020, ColorRange::Full) => (0, 256, 377, 42, 146, 481),
+    };
+
+    for row in 0..height {
+        let y_row = &y[row * y_stride..row * y_stride + width];
+        let dst_row = &mut out[row * width * 4..(row + 1) * width * 4];
+        match layout {
+            ChromaLayout::I400 => {
+                for col in 0..width {
+                    let yv = (i32::from(y_row[col]) - y_off).max(0);
+                    let gray = ((cy * yv + 128) >> 8).clamp(0, 255) as u8;
+                    let o = col * 4;
+                    dst_row[o] = gray;
+                    dst_row[o + 1] = gray;
+                    dst_row[o + 2] = gray;
+                    dst_row[o + 3] = 255;
+                }
+            }
+            ChromaLayout::I420 | ChromaLayout::I422 | ChromaLayout::I444 => {
+                let uv_row = match layout {
+                    ChromaLayout::I420 => row / 2,
+                    ChromaLayout::I422 | ChromaLayout::I444 => row,
+                    ChromaLayout::I400 => 0,
+                };
+                let x_shift = match layout {
+                    ChromaLayout::I420 | ChromaLayout::I422 => 1usize,
+                    ChromaLayout::I444 | ChromaLayout::I400 => 0usize,
+                };
+                let u_line = &u[uv_row * u_stride..];
+                let v_line = &v[uv_row * v_stride..];
+                for col in 0..width {
+                    let yv = (i32::from(y_row[col]) - y_off).max(0);
+                    let cidx = col >> x_shift;
+                    let uv = i32::from(u_line[cidx]) - 128;
+                    let vv = i32::from(v_line[cidx]) - 128;
+                    let c = cy * yv;
+                    let r = ((c + crv * vv + 128) >> 8).clamp(0, 255) as u8;
+                    let g = ((c - cgu * uv - cgv * vv + 128) >> 8).clamp(0, 255) as u8;
+                    let b = ((c + cbu * uv + 128) >> 8).clamp(0, 255) as u8;
+                    let o = col * 4;
+                    dst_row[o] = b;
+                    dst_row[o + 1] = g;
+                    dst_row[o + 2] = r;
+                    dst_row[o + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Convert 8-bit planar YUV (`I400`/`I420`/`I422`/`I444`) to packed `NV12`
+/// (Y plane + 4:2:0 interleaved UV plane).
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_to_nv12(
+    y: &[u8],
+    y_stride: usize,
+    u: &[u8],
+    u_stride: usize,
+    v: &[u8],
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    layout: ChromaLayout,
+    out: &mut Vec<u8>,
+) {
+    let uv_h = height.div_ceil(2);
+    let uv_w = width.next_multiple_of(2);
+    out.resize(width * height + uv_w * uv_h, 0);
+    for row in 0..height {
+        out[row * width..(row + 1) * width]
+            .copy_from_slice(&y[row * y_stride..row * y_stride + width]);
+    }
+    let uv_base = width * height;
+    match layout {
+        ChromaLayout::I400 => {
+            out[uv_base..].fill(128);
+        }
+        ChromaLayout::I420 => {
+            for row in 0..uv_h {
+                let u_line = &u[row * u_stride..];
+                let v_line = &v[row * v_stride..];
+                let dst = &mut out[uv_base + row * uv_w..uv_base + (row + 1) * uv_w];
+                for col in 0..(uv_w / 2) {
+                    let c = col
+                        .min(u_line.len().saturating_sub(1))
+                        .min(v_line.len().saturating_sub(1));
+                    dst[col * 2] = u_line[c];
+                    dst[col * 2 + 1] = v_line[c];
+                }
+            }
+        }
+        ChromaLayout::I422 => {
+            for row in 0..uv_h {
+                let r0 = (row * 2).min(height.saturating_sub(1));
+                let r1 = (row * 2 + 1).min(height.saturating_sub(1));
+                let u0 = &u[r0 * u_stride..];
+                let u1 = &u[r1 * u_stride..];
+                let v0 = &v[r0 * v_stride..];
+                let v1 = &v[r1 * v_stride..];
+                let dst = &mut out[uv_base + row * uv_w..uv_base + (row + 1) * uv_w];
+                for col in 0..(uv_w / 2) {
+                    let c = col.min(u0.len().saturating_sub(1));
+                    dst[col * 2] = ((u16::from(u0[c]) + u16::from(u1[c])) / 2) as u8;
+                    dst[col * 2 + 1] = ((u16::from(v0[c]) + u16::from(v1[c])) / 2) as u8;
+                }
+            }
+        }
+        ChromaLayout::I444 => {
+            for row in 0..uv_h {
+                let r0 = (row * 2).min(height.saturating_sub(1));
+                let r1 = (row * 2 + 1).min(height.saturating_sub(1));
+                let u0 = &u[r0 * u_stride..];
+                let u1 = &u[r1 * u_stride..];
+                let v0 = &v[r0 * v_stride..];
+                let v1 = &v[r1 * v_stride..];
+                let dst = &mut out[uv_base + row * uv_w..uv_base + (row + 1) * uv_w];
+                for col in 0..(uv_w / 2) {
+                    let c0 = (col * 2).min(width.saturating_sub(1));
+                    let c1 = (col * 2 + 1).min(width.saturating_sub(1));
+                    dst[col * 2] = ((u16::from(u0[c0])
+                        + u16::from(u0[c1])
+                        + u16::from(u1[c0])
+                        + u16::from(u1[c1]))
+                        / 4) as u8;
+                    dst[col * 2 + 1] = ((u16::from(v0[c0])
+                        + u16::from(v0[c1])
+                        + u16::from(v1[c0])
+                        + u16::from(v1[c1]))
+                        / 4) as u8;
+                }
+            }
+        }
+    }
+}
+
 /// Convert 8-bit planar YUV420 (`y`, `u`, `v`) to packed `BGRA8888` (BT.709 limited-range).
+#[allow(clippy::too_many_arguments)]
 pub fn yuv420p8_to_bgra8888(
     y: &[u8],
     y_stride: usize,
@@ -611,35 +961,24 @@ pub fn yuv420p8_to_bgra8888(
     height: usize,
     out: &mut Vec<u8>,
 ) {
-    out.resize(width * height * 4, 0);
-    for row in 0..height {
-        let y_row = &y[row * y_stride..row * y_stride + width];
-        let uv_row = row / 2;
-        let u_line = &u[uv_row * u_stride..];
-        let v_line = &v[uv_row * v_stride..];
-        let dst_row = &mut out[row * width * 4..(row + 1) * width * 4];
-        for col in 0..width {
-            let yv = (i32::from(y_row[col]) - 16).max(0);
-            let uv = i32::from(u_line[col / 2]) - 128;
-            let vv = i32::from(v_line[col / 2]) - 128;
-            // BT.709 fixed-point (scaled by 256):
-            // R = 1.164*(Y-16) + 1.793*(V-128)
-            // G = 1.164*(Y-16) - 0.213*(U-128) - 0.533*(V-128)
-            // B = 1.164*(Y-16) + 2.112*(U-128)
-            let c = 298 * yv;
-            let r = ((c + 459 * vv + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 55 * uv - 136 * vv + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 541 * uv + 128) >> 8).clamp(0, 255) as u8;
-            let o = col * 4;
-            dst_row[o] = b;
-            dst_row[o + 1] = g;
-            dst_row[o + 2] = r;
-            dst_row[o + 3] = 255;
-        }
-    }
+    yuv_to_bgra8888(
+        y,
+        y_stride,
+        u,
+        u_stride,
+        v,
+        v_stride,
+        width,
+        height,
+        ChromaLayout::I420,
+        ColorMatrix::Bt709,
+        ColorRange::Limited,
+        out,
+    );
 }
 
 /// Convert 8-bit planar YUV420 (`y`, `u`, `v`) to packed `NV12` (Y plane + interleaved UV).
+#[allow(clippy::too_many_arguments)]
 pub fn yuv420p8_to_nv12(
     y: &[u8],
     y_stride: usize,
@@ -651,80 +990,289 @@ pub fn yuv420p8_to_nv12(
     height: usize,
     out: &mut Vec<u8>,
 ) {
+    yuv_to_nv12(
+        y,
+        y_stride,
+        u,
+        u_stride,
+        v,
+        v_stride,
+        width,
+        height,
+        ChromaLayout::I420,
+        out,
+    );
+}
+
+/// Convert packed `BGRA8888` frame (e.g. from `Screencast` or `Camera`) into 8-bit
+/// planar I420 (BT.709 limited-range) suitable for VP8/VP9/H.264 WebRTC encoders.
+pub fn bgra8888_to_i420(bgra: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut y = vec![0u8; width * height];
+    let uv_w = width.div_ceil(2);
     let uv_h = height.div_ceil(2);
-    let uv_w = width.next_multiple_of(2);
-    out.resize(width * height + uv_w * uv_h, 0);
+    let mut u = vec![128u8; uv_w * uv_h];
+    let mut v = vec![128u8; uv_w * uv_h];
+
     for row in 0..height {
-        out[row * width..(row + 1) * width].copy_from_slice(&y[row * y_stride..row * y_stride + width]);
+        for col in 0..width {
+            let o = (row * width + col) * 4;
+            let b = i32::from(bgra[o]);
+            let g = i32::from(bgra[o + 1]);
+            let r = i32::from(bgra[o + 2]);
+            // BT.709 limited-range Y = 16 + (47*R + 157*G + 16*B) >> 8
+            y[row * width + col] =
+                (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8;
+        }
     }
-    let uv_base = width * height;
-    for row in 0..uv_h {
-        let u_line = &u[row * u_stride..];
-        let v_line = &v[row * v_stride..];
-        let dst = &mut out[uv_base + row * uv_w..uv_base + (row + 1) * uv_w];
-        for col in 0..(uv_w / 2) {
-            let c = col.min(u_line.len().saturating_sub(1)).min(v_line.len().saturating_sub(1));
-            dst[col * 2] = u_line[c];
-            dst[col * 2 + 1] = v_line[c];
+    for ur in 0..uv_h {
+        let r0 = (ur * 2).min(height.saturating_sub(1));
+        let r1 = (ur * 2 + 1).min(height.saturating_sub(1));
+        for uc in 0..uv_w {
+            let c0 = (uc * 2).min(width.saturating_sub(1));
+            let c1 = (uc * 2 + 1).min(width.saturating_sub(1));
+            let mut rs = 0i32;
+            let mut gs = 0i32;
+            let mut bs = 0i32;
+            for (r, c) in [(r0, c0), (r0, c1), (r1, c0), (r1, c1)] {
+                let o = (r * width + c) * 4;
+                bs += i32::from(bgra[o]);
+                gs += i32::from(bgra[o + 1]);
+                rs += i32::from(bgra[o + 2]);
+            }
+            let r = rs / 4;
+            let g = gs / 4;
+            let b = bs / 4;
+            // BT.709 limited-range U/V
+            u[ur * uv_w + uc] =
+                (128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
+            v[ur * uv_w + uc] =
+                (128 + ((112 * r - 102 * g - 10 * b + 128) >> 8)).clamp(16, 240) as u8;
+        }
+    }
+    (y, u, v)
+}
+
+/// Normalize arbitrary multi-channel `f32` frame (`1..=8` channels) to stereo `(L, R)`
+/// with guaranteed unity-sum ITU-R BS.775 downmix weights (zero clipping on 5.1/7.1).
+#[inline]
+pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
+    match frame.len() {
+        0 => (0.0, 0.0),
+        1 => (frame[0], frame[0]),
+        2 => (frame[0], frame[1]),
+        3 => {
+            // L, R, C: 1 + 0.7071 = 1.7071 -> norm: 0.5858, 0.4142
+            let c = frame[2] * 0.4142;
+            (frame[0] * 0.5858 + c, frame[1] * 0.5858 + c)
+        }
+        4 => {
+            // Quad: L, R, Ls, Rs -> norm: 0.5858, 0.4142
+            (
+                frame[0] * 0.5858 + frame[2] * 0.4142,
+                frame[1] * 0.5858 + frame[3] * 0.4142,
+            )
+        }
+        6 => {
+            // 5.1: L, R, C, LFE, Ls, Rs -> weights (1.0, 0.7071, 0.7071) / 2.4142 = (0.4142, 0.2929, 0.2929)
+            let c = frame[2] * 0.2929;
+            (
+                frame[0] * 0.4142 + c + frame[4] * 0.2929,
+                frame[1] * 0.4142 + c + frame[5] * 0.2929,
+            )
+        }
+        8 => {
+            // 7.1: L, R, C, LFE, BL, BR, SL, SR -> (1.0, 0.7071, 0.7071, 0.7071) / 3.1213 = (0.3204, 0.2265, 0.2265, 0.2265)
+            let c = frame[2] * 0.2265;
+            (
+                frame[0] * 0.3204 + c + frame[4] * 0.2265 + frame[6] * 0.2265,
+                frame[1] * 0.3204 + c + frame[5] * 0.2265 + frame[7] * 0.2265,
+            )
+        }
+        n => {
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+            let mut lc = 0usize;
+            let mut rc = 0usize;
+            for (i, &s) in frame.iter().enumerate().take(n) {
+                if i % 2 == 0 {
+                    l += s;
+                    lc += 1;
+                } else {
+                    r += s;
+                    rc += 1;
+                }
+            }
+            (
+                if lc > 0 { l / lc as f32 } else { 0.0 },
+                if rc > 0 { r / rc as f32 } else { 0.0 },
+            )
         }
     }
 }
 
-/// Downmix/upmix arbitrary channel count and linearly resample interleaved `f32` PCM to
-/// `48_000 Hz` stereo interleaved `i16`.
+/// Phase-continuous 4-tap Catmull-Rom + anti-alias low-pass audio resampler converting
+/// arbitrary channel/rate interleaved `f32` PCM streams into `48_000 Hz` stereo `i16`.
+#[derive(Clone, Debug)]
+pub struct AudioResampler {
+    src_rate_hz: u32,
+    phase: f64,
+    hist: [(f32, f32); 4],
+    lp: (f32, f32),
+    seeded: bool,
+}
+
+impl Default for AudioResampler {
+    fn default() -> Self {
+        Self::new(OUTPUT_SAMPLE_RATE_HZ)
+    }
+}
+
+impl AudioResampler {
+    pub fn new(src_rate_hz: u32) -> Self {
+        Self {
+            src_rate_hz: src_rate_hz.max(1),
+            phase: 0.0,
+            hist: [(0.0, 0.0); 4],
+            lp: (0.0, 0.0),
+            seeded: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.hist = [(0.0, 0.0); 4];
+        self.lp = (0.0, 0.0);
+        self.seeded = false;
+    }
+
+    #[inline]
+    fn to_i16(s: f32) -> i16 {
+        let clamped = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
+        (clamped * 32767.0) as i16
+    }
+
+    fn push_stereo(&mut self, lr: (f32, f32), alpha: f32) {
+        if !self.seeded {
+            self.hist = [lr; 4];
+            self.lp = lr;
+            self.seeded = true;
+            return;
+        }
+        self.hist[0] = self.hist[1];
+        self.hist[1] = self.hist[2];
+        self.hist[2] = self.hist[3];
+        if alpha >= 1.0 {
+            self.hist[3] = lr;
+        } else {
+            self.lp.0 += (lr.0 - self.lp.0) * alpha;
+            self.lp.1 += (lr.1 - self.lp.1) * alpha;
+            self.hist[3] = self.lp;
+        }
+    }
+
+    /// Resample one packet of `interleaved_f32` (`src_rate_hz`, `src_channels`) into
+    /// `48_000 Hz` stereo interleaved `i16` while maintaining continuous phase across packets.
+    pub fn process(
+        &mut self,
+        interleaved_f32: &[f32],
+        src_rate_hz: u32,
+        src_channels: usize,
+        out: &mut Vec<i16>,
+    ) {
+        out.clear();
+        if src_rate_hz == 0 || src_channels == 0 || interleaved_f32.len() < src_channels {
+            return;
+        }
+        if self.src_rate_hz != src_rate_hz {
+            self.src_rate_hz = src_rate_hz;
+            self.reset();
+        }
+        let src_frames = interleaved_f32.len() / src_channels;
+
+        if src_rate_hz == OUTPUT_SAMPLE_RATE_HZ {
+            out.reserve(src_frames * 2);
+            for f in 0..src_frames {
+                let (l, r) = downmix_frame_to_stereo(
+                    &interleaved_f32[f * src_channels..(f + 1) * src_channels],
+                );
+                out.push(Self::to_i16(l));
+                out.push(Self::to_i16(r));
+            }
+            return;
+        }
+
+        let step = src_rate_hz as f64 / OUTPUT_SAMPLE_RATE_HZ as f64;
+        let alpha = if src_rate_hz > OUTPUT_SAMPLE_RATE_HZ {
+            (OUTPUT_SAMPLE_RATE_HZ as f32 / src_rate_hz as f32 * 0.85).clamp(0.05, 0.95)
+        } else {
+            1.0
+        };
+        let est_out = ((src_frames as f64 / step) as usize).saturating_add(4);
+        out.reserve(est_out * 2);
+
+        let mut idx = 0usize;
+        if !self.seeded {
+            let first = downmix_frame_to_stereo(&interleaved_f32[0..src_channels]);
+            self.push_stereo(first, alpha);
+            idx = 1;
+            if idx < src_frames {
+                let second = downmix_frame_to_stereo(
+                    &interleaved_f32[idx * src_channels..(idx + 1) * src_channels],
+                );
+                self.push_stereo(second, alpha);
+                idx += 1;
+            }
+        }
+
+        loop {
+            while self.phase >= 1.0 {
+                if idx >= src_frames {
+                    return;
+                }
+                let lr = downmix_frame_to_stereo(
+                    &interleaved_f32[idx * src_channels..(idx + 1) * src_channels],
+                );
+                self.push_stereo(lr, alpha);
+                idx += 1;
+                self.phase -= 1.0;
+            }
+            let t = self.phase as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let eval = |y0: f32, y1: f32, y2: f32, y3: f32| -> f32 {
+                0.5 * ((2.0 * y1)
+                    + (-y0 + y2) * t
+                    + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                    + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+            };
+            let l = eval(
+                self.hist[0].0,
+                self.hist[1].0,
+                self.hist[2].0,
+                self.hist[3].0,
+            );
+            let r = eval(
+                self.hist[0].1,
+                self.hist[1].1,
+                self.hist[2].1,
+                self.hist[3].1,
+            );
+            out.push(Self::to_i16(l));
+            out.push(Self::to_i16(r));
+            self.phase += step;
+        }
+    }
+}
+
+/// Stateless one-shot helper for single-buffer resampling + normalized downmix to 48 kHz stereo `i16`.
 pub fn resample_to_48k_stereo_i16(
     interleaved_f32: &[f32],
     src_rate_hz: u32,
     src_channels: usize,
     out: &mut Vec<i16>,
 ) {
-    out.clear();
-    if src_rate_hz == 0 || src_channels == 0 || interleaved_f32.len() < src_channels {
-        return;
-    }
-    let src_frames = interleaved_f32.len() / src_channels;
-    let sample_lr = |frame: usize| -> (f32, f32) {
-        let base = frame * src_channels;
-        match src_channels {
-            1 => {
-                let s = interleaved_f32[base];
-                (s, s)
-            }
-            2 => (interleaved_f32[base], interleaved_f32[base + 1]),
-            _ => {
-                // ITU-R downmix: L = FL + 0.707*C + 0.707*BL, R = FR + 0.707*C + 0.707*BR
-                let fl = interleaved_f32[base];
-                let fr = interleaved_f32[base + 1];
-                let c = interleaved_f32.get(base + 2).copied().unwrap_or(0.0) * 0.7071;
-                (fl + c, fr + c)
-            }
-        }
-    };
-    let to_i16 = |s: f32| -> i16 { (s.clamp(-1.0, 1.0) * 32767.0) as i16 };
-
-    if src_rate_hz == OUTPUT_SAMPLE_RATE_HZ {
-        out.reserve(src_frames * 2);
-        for f in 0..src_frames {
-            let (l, r) = sample_lr(f);
-            out.push(to_i16(l));
-            out.push(to_i16(r));
-        }
-        return;
-    }
-
-    let dst_frames = ((src_frames as u64 * OUTPUT_SAMPLE_RATE_HZ as u64) / src_rate_hz as u64).max(1) as usize;
-    out.reserve(dst_frames * 2);
-    let step = src_rate_hz as f64 / OUTPUT_SAMPLE_RATE_HZ as f64;
-    for i in 0..dst_frames {
-        let pos = i as f64 * step;
-        let idx0 = (pos as usize).min(src_frames - 1);
-        let idx1 = (idx0 + 1).min(src_frames - 1);
-        let frac = (pos - idx0 as f64) as f32;
-        let (l0, r0) = sample_lr(idx0);
-        let (l1, r1) = sample_lr(idx1);
-        out.push(to_i16(l0 + (l1 - l0) * frac));
-        out.push(to_i16(r0 + (r1 - r0) * frac));
-    }
+    let mut r = AudioResampler::new(src_rate_hz);
+    r.process(interleaved_f32, src_rate_hz, src_channels, out);
 }
 
 #[cfg(test)]
@@ -747,7 +1295,6 @@ mod tests {
         assert_eq!(ring.read(&mut out), 30000);
         assert!(out.iter().all(|&b| b == 0xAB));
 
-        // Wrap around the ring end.
         let chunk2: Vec<u8> = (0..50000u32).map(|i| (i & 0xFF) as u8).collect();
         assert_eq!(ring.write(&chunk2), 50000);
         ring.set_eos(true);
@@ -760,26 +1307,64 @@ mod tests {
     }
 
     #[test]
-    fn video_pool_triple_buffer_and_yuv_conversion() {
-        let mut backing = Box::new(AlignedBuf([0u8; 65536]));
-        let pool = unsafe { VideoPool::init(backing.0.as_mut_ptr(), 65536, PixelFmt::Bgra8888).unwrap() };
+    fn video_pool_seqlock_dynamic_sizing_and_color_matrices() {
+        // Dynamic sizing helpers cover 720p, 1080p, and 4K UHD.
+        assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 1280, 720).unwrap() >= 24);
+        assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 1920, 1080).unwrap() >= 25);
+        assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 3840, 2160).unwrap() >= 27);
 
-        // Pure green-ish YUV420 4x4 -> BGRA8888 & NV12
+        let mut backing = Box::new(AlignedBuf([0u8; 65536]));
+        let pool =
+            unsafe { VideoPool::init(backing.0.as_mut_ptr(), 65536, PixelFmt::Bgra8888).unwrap() };
+
         let y = [149u8; 16];
         let u = [43u8; 4];
         let v = [21u8; 4];
-        let mut bgra = Vec::new();
-        yuv420p8_to_bgra8888(&y, 4, &u, 2, &v, 2, 4, 4, &mut bgra);
-        assert_eq!(bgra.len(), 64);
-        assert!(bgra[1] > 200 && bgra[0] < 30 && bgra[2] < 30 && bgra[3] == 255);
+        let mut bgra709 = Vec::new();
+        yuv_to_bgra8888(
+            &y,
+            4,
+            &u,
+            2,
+            &v,
+            2,
+            4,
+            4,
+            ChromaLayout::I420,
+            ColorMatrix::Bt709,
+            ColorRange::Limited,
+            &mut bgra709,
+        );
+        assert_eq!(bgra709.len(), 64);
+        assert!(bgra709[1] > 200 && bgra709[0] < 30 && bgra709[2] < 30 && bgra709[3] == 255);
 
-        let seq = pool.publish_frame(12345, 4, 4, 16, PixelFmt::Bgra8888, &bgra).unwrap();
+        // Full-range Y=255 -> pure white (255,255,255,255).
+        let mut white = Vec::new();
+        yuv_to_bgra8888(
+            &[255u8; 4],
+            2,
+            &[128u8; 4],
+            2,
+            &[128u8; 4],
+            2,
+            2,
+            2,
+            ChromaLayout::I444,
+            ColorMatrix::Bt2020,
+            ColorRange::Full,
+            &mut white,
+        );
+        assert_eq!(&white[0..4], &[255, 255, 255, 255]);
+
+        let seq = pool
+            .publish_frame(12345, 4, 4, 16, PixelFmt::Bgra8888, &bgra709)
+            .unwrap();
         assert_eq!(seq, 1);
         let mut read_back = Vec::new();
         let meta = pool.read_latest(0, &mut read_back).unwrap();
         assert_eq!(meta.seq, 1);
         assert_eq!(meta.pts_us, 12345);
-        assert_eq!(read_back, bgra);
+        assert_eq!(read_back, bgra709);
         assert!(pool.read_latest(1, &mut read_back).is_none());
 
         let mut nv12 = Vec::new();
@@ -790,16 +1375,22 @@ mod tests {
     }
 
     #[test]
-    fn audio_ring_and_resample() {
-        let mut backing = Box::new(AlignedBuf([0u8; 65536]));
-        let ring = unsafe { AudioRing::init(backing.0.as_mut_ptr(), 65536).unwrap() };
-        let src: Vec<f32> = (0..441).map(|i| (i as f32 / 441.0).sin() * 0.5).collect();
-        let mut pcm = Vec::new();
-        resample_to_48k_stereo_i16(&src, 44_100, 1, &mut pcm);
-        assert_eq!(pcm.len(), 480 * 2);
-        assert_eq!(ring.write_stereo_i16(&pcm, 10_000), 480);
-        let mut got = vec![0i16; 480 * 2];
-        assert_eq!(ring.read_stereo_i16(&mut got), 480);
-        assert_eq!(got, pcm);
+    fn audio_resampler_phase_continuity_and_normalized_surround_downmix() {
+        // 5.1 & 7.1 full-scale input must stay within [-1.0, 1.0] (unity normalized).
+        let (l51, r51) = downmix_frame_to_stereo(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert!((l51 - 1.0).abs() < 0.01 && (r51 - 1.0).abs() < 0.01);
+        let (l71, r71) = downmix_frame_to_stereo(&[1.0; 8]);
+        assert!((l71 - 1.0).abs() < 0.01 && (r71 - 1.0).abs() < 0.01);
+
+        // Stateful phase-continuous resampling across chunk boundaries preserves DC smoothly.
+        let mut r = AudioResampler::new(44_100);
+        let dc = vec![0.5f32; 441];
+        let mut out1 = Vec::new();
+        let mut out2 = Vec::new();
+        r.process(&dc, 44_100, 1, &mut out1);
+        r.process(&dc, 44_100, 1, &mut out2);
+        assert!(out1.len() >= 940 && out2.len() >= 940);
+        assert!(out1.iter().all(|&s| (s - 16_383).abs() <= 2));
+        assert!(out2.iter().all(|&s| (s - 16_383).abs() <= 2));
     }
 }

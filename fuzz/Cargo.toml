@@ -9,6 +9,9 @@ cargo-fuzz = true
 
 [workspace]
 
+[patch.crates-io]
+openh264-sys2 = { path = "../patches/openh264-sys2" }
+
 [dependencies]
 libfuzzer-sys = "0.4"
 media-core = { path = "../crates/media-core" }

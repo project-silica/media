@@ -2,22 +2,33 @@
 //!
 //! Capabilities held: ONLY `silica.media.Session` server endpoint at `FIRST_GRANT + 0`.
 //! Zero filesystem, zero network, zero UI, zero audio, zero device capabilities.
-//! All bitstream input and decoded video/audio output travel through caller-lent
-//! `Frame` memory (`Move #3: the holder pays`), with zero idle wakeups when paused
-//! (`Move #2: kernel Notification + Condvar`).
+//!
+//! - Real streaming ring-backed `StreamPipe` / `RingMediaSource` with flow-control
+//!   backpressure (zero 256 KiB startup truncation, zero 32 MiB whole-file cap).
+//! - Tear-free seqlock `VideoPool` dynamically sized for 720p / 1080p / 4K.
+//! - Mutex released during heavy codec `open_streaming()` / `step()` so `poll_status()`,
+//!   `push_data()`, `set_playing()`, and `close()` never stall behind a decode frame.
+//! - Strict `wake` capability validation + `CapNotice` client-death teardown watcher.
 
 #![allow(unexpected_cfgs)]
-use media_core::{AudioKind, DecodedOutput, DiscoveredStream, MAX_BUFFER_BYTES, MediaPipeline, VideoKind};
-use media_ring::{AudioRing, BitstreamRing, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH, PixelFmt, VideoPool};
-use silica_native::{CapHandle, PeerMem, signal_notification};
+use media_core::stream::StreamPipe;
+use media_core::{AudioKind, DecodedOutput, DiscoveredStream, MediaPipeline, VideoKind};
+use media_ring::{
+    AudioRing, BitstreamRing, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH, PixelFmt, VideoPool,
+};
 #[cfg(target_os = "silica")]
 use silica_native::grant_slot;
-use silica_protocols::media::session::{
-    AudioCodec, CloseReply, Container, Error, OpenReply, PixelFormat, PollStatusReply, PushDataReply,
-    ReconfigureVideoReply, SeekReply, Server, SetPlayingReply, Status, StreamInfo, VideoCodec,
+use silica_native::{
+    CapHandle, ObjectType, OwnedObject, PeerMem, WaitMode, cap_notice, inspect_slot,
+    signal_notification, wait_notification,
 };
 #[cfg(target_os = "silica")]
 use silica_protocols::media::session;
+use silica_protocols::media::session::{
+    AudioCodec, CloseReply, Container, Error, OpenReply, PixelFormat, PollStatusReply,
+    PushDataReply, ReconfigureVideoReply, SeekReply, Server, SetPlayingReply, Status, StreamInfo,
+    VideoCodec,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -74,6 +85,7 @@ fn to_stream_info(d: DiscoveredStream, pf: PixelFmt) -> StreamInfo {
 }
 
 struct ActiveSession {
+    id: u64,
     _bitstream_mem: PeerMem,
     bitstream: BitstreamRing,
     _video_mem: PeerMem,
@@ -81,11 +93,12 @@ struct ActiveSession {
     _audio_mem: PeerMem,
     audio_ring: AudioRing,
     wake: CapHandle,
+    _wake_notice: Option<CapHandle>,
+    pipe: Arc<StreamPipe>,
     pixel_format: PixelFmt,
     max_width: u32,
     max_height: u32,
-    buffered: Vec<u8>,
-    input_eos: bool,
+    stream_info: DiscoveredStream,
     pipeline_opened: bool,
     playing: bool,
     decode_eos: bool,
@@ -95,94 +108,68 @@ struct ActiveSession {
     audio_pts_us: u64,
     dropped_frames: u32,
     decode_errors: u32,
-    pipeline: MediaPipeline,
+    /// `None` while checked out by `decode_worker` (mutex released during decode!).
+    pipeline: Option<MediaPipeline>,
+    /// Deferred reconfigure applied as soon as `pipeline` returns from worker.
+    pending_reconfig: Option<(PixelFmt, u32, u32)>,
 }
 
 struct SharedState {
     session: Option<ActiveSession>,
+    next_session_id: u64,
 }
 
 struct MediaServer {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    death_note: Option<Arc<OwnedObject>>,
 }
 
 impl MediaServer {
     fn new() -> Self {
-        let shared = Arc::new((Mutex::new(SharedState { session: None }), Condvar::new()));
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                session: None,
+                next_session_id: 1,
+            }),
+            Condvar::new(),
+        ));
         let worker_shared = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name("media-decode".into())
-            .stack_size(1024 * 1024)
+            .stack_size(2 * 1024 * 1024)
             .spawn(move || decode_worker(worker_shared));
-        Self { shared }
+
+        let death_note = OwnedObject::new(ObjectType::Notification, 0).map(Arc::new);
+        if let Some(note) = death_note.as_ref().map(Arc::clone) {
+            let watch_shared = Arc::clone(&shared);
+            let _ = thread::Builder::new()
+                .name("media-cap-watch".into())
+                .stack_size(256 * 1024)
+                .spawn(move || client_death_watcher(note, watch_shared));
+        }
+
+        Self { shared, death_note }
     }
 }
 
-fn decode_worker(shared: Arc<(Mutex<SharedState>, Condvar)>) {
-    let (lock, cvar) = &*shared;
+/// Kernel `CapNotice` watcher: immediately tears down the active session and
+/// unblocks `StreamPipe` if the client exits or revokes its lent capabilities.
+fn client_death_watcher(note: Arc<OwnedObject>, shared: Arc<(Mutex<SharedState>, Condvar)>) {
     loop {
+        if wait_notification(note.slot(), WaitMode::Forever).is_none() {
+            break;
+        }
+        let (lock, cvar) = &*shared;
         let mut guard = lock.lock().unwrap();
-        // Park with strictly zero idle wakeups whenever closed, paused, finished, or waiting for EOS/data.
-        while !can_work(&guard) {
-            guard = cvar.wait(guard).unwrap();
-        }
-        let Some(sess) = guard.session.as_mut() else { continue };
-
-        // Open the container pipeline once we have EOS or >= 256 KiB buffered.
-        if !sess.pipeline_opened && (sess.input_eos || sess.buffered.len() >= 256 * 1024) {
-            let bytes = core::mem::take(&mut sess.buffered);
-            match sess.pipeline.open_bytes(bytes) {
-                Ok(_info) => {
-                    sess.pipeline_opened = true;
-                }
-                Err(_) => {
-                    sess.decode_errors = sess.decode_errors.saturating_add(1);
-                    sess.decode_eos = true;
-                    let wake_slot = sess.wake.slot();
-                    drop(guard);
-                    let _ = signal_notification(wake_slot);
-                    continue;
-                }
+        let dead = guard
+            .session
+            .as_ref()
+            .is_some_and(|s| inspect_slot(s.wake.slot()).is_none());
+        if dead {
+            if let Some(sess) = guard.session.take() {
+                sess.pipe.close();
             }
-        }
-
-        if !sess.pipeline_opened {
-            continue;
-        }
-
-        let output = sess.pipeline.step();
-        sess.decode_errors = sess.pipeline.decode_errors();
-        let wake_slot = sess.wake.slot();
-        match output {
-            DecodedOutput::Video { pts_us, width, height, stride, pixel_format, pixels } => {
-                if sess.video_pool.publish_frame(pts_us, width, height, stride, pixel_format, &pixels).is_some() {
-                    sess.video_frames_decoded += 1;
-                    sess.video_pts_us = pts_us;
-                } else {
-                    sess.dropped_frames = sess.dropped_frames.saturating_add(1);
-                }
-                drop(guard);
-                let _ = signal_notification(wake_slot);
-            }
-            DecodedOutput::Audio { pts_us, pcm_stereo_i16 } => {
-                let written = sess.audio_ring.write_stereo_i16(&pcm_stereo_i16, pts_us);
-                if written > 0 {
-                    sess.audio_frames_decoded += written as u64;
-                    sess.audio_pts_us = pts_us;
-                } else {
-                    sess.dropped_frames = sess.dropped_frames.saturating_add(1);
-                }
-                drop(guard);
-                let _ = signal_notification(wake_slot);
-            }
-            DecodedOutput::NeedMoreData => {
-                // Wait for more bytes via push_data.
-            }
-            DecodedOutput::EndOfStream => {
-                sess.decode_eos = true;
-                drop(guard);
-                let _ = signal_notification(wake_slot);
-            }
+            cvar.notify_all();
         }
     }
 }
@@ -191,13 +178,135 @@ fn can_work(state: &SharedState) -> bool {
     let Some(sess) = state.session.as_ref() else {
         return false;
     };
-    if !sess.playing || sess.decode_eos {
+    if !sess.playing || sess.decode_eos || sess.pipeline.is_none() {
         return false;
     }
     if !sess.pipeline_opened {
-        return sess.input_eos || sess.buffered.len() >= 256 * 1024;
+        // Open as soon as ANY initial bytes or EOS arrive (zero 256 KiB truncation!).
+        return sess.pipe.total_written() > 0 || sess.pipe.is_eos();
     }
     true
+}
+
+fn decode_worker(shared: Arc<(Mutex<SharedState>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let (sess_id, mut pipeline, need_open, pipe) = {
+            let mut guard = lock.lock().unwrap();
+            // Park with strictly zero idle wakeups whenever closed, paused, finished, or awaiting data.
+            while !can_work(&guard) {
+                guard = cvar.wait(guard).unwrap();
+            }
+            let Some(sess) = guard.session.as_mut() else {
+                continue;
+            };
+            let Some(mut pipe_engine) = sess.pipeline.take() else {
+                continue;
+            };
+            if let Some((pf, mw, mh)) = sess.pending_reconfig.take() {
+                pipe_engine.reconfigure_video(pf, mw, mh);
+            }
+            (
+                sess.id,
+                pipe_engine,
+                !sess.pipeline_opened,
+                Arc::clone(&sess.pipe),
+            )
+        };
+
+        // Mutex is RELEASED here during container probing and frame decoding!
+        if need_open {
+            let open_res = pipeline.open_streaming(pipe);
+            let mut guard = lock.lock().unwrap();
+            if let Some(sess) = guard.session.as_mut().filter(|s| s.id == sess_id) {
+                match open_res {
+                    Ok(info) => {
+                        sess.pipeline_opened = true;
+                        sess.stream_info = info;
+                        sess.pipeline = Some(pipeline);
+                    }
+                    Err(_) => {
+                        sess.decode_errors = sess.decode_errors.saturating_add(1);
+                        sess.decode_eos = true;
+                        sess.pipeline = Some(pipeline);
+                        let wake_slot = sess.wake.slot();
+                        cvar.notify_all();
+                        drop(guard);
+                        let _ = signal_notification(wake_slot);
+                        continue;
+                    }
+                }
+            }
+            cvar.notify_all();
+            continue;
+        }
+
+        let output = pipeline.step();
+        let updated_info = pipeline.info();
+        let dec_errors = pipeline.decode_errors();
+
+        let wake_to_signal = {
+            let mut guard = lock.lock().unwrap();
+            if let Some(sess) = guard.session.as_mut().filter(|s| s.id == sess_id) {
+                sess.stream_info = updated_info;
+                sess.decode_errors = dec_errors;
+                if let Some((pf, mw, mh)) = sess.pending_reconfig.take() {
+                    pipeline.reconfigure_video(pf, mw, mh);
+                }
+                sess.pipeline = Some(pipeline);
+                let wake_slot = sess.wake.slot();
+                let should_signal = match output {
+                    DecodedOutput::Video {
+                        pts_us,
+                        width,
+                        height,
+                        stride,
+                        pixel_format,
+                        pixels,
+                    } => {
+                        if sess
+                            .video_pool
+                            .publish_frame(pts_us, width, height, stride, pixel_format, &pixels)
+                            .is_some()
+                        {
+                            sess.video_frames_decoded += 1;
+                            sess.video_pts_us = pts_us;
+                        } else {
+                            sess.dropped_frames = sess.dropped_frames.saturating_add(1);
+                        }
+                        true
+                    }
+                    DecodedOutput::Audio {
+                        pts_us,
+                        pcm_stereo_i16,
+                    } => {
+                        let written = sess.audio_ring.write_stereo_i16(&pcm_stereo_i16, pts_us);
+                        if written > 0 {
+                            sess.audio_frames_decoded += written as u64;
+                            sess.audio_pts_us = pts_us;
+                        } else {
+                            sess.dropped_frames = sess.dropped_frames.saturating_add(1);
+                        }
+                        true
+                    }
+                    DecodedOutput::NeedMoreData => false,
+                    DecodedOutput::EndOfStream => {
+                        sess.decode_eos = true;
+                        true
+                    }
+                };
+                cvar.notify_all();
+                if should_signal { Some(wake_slot) } else { None }
+            } else {
+                cvar.notify_all();
+                None
+            }
+        };
+
+        if let Some(wake_slot) = wake_to_signal {
+            let _ = signal_notification(wake_slot);
+        }
+    }
 }
 
 impl Server<CapHandle> for MediaServer {
@@ -212,9 +321,21 @@ impl Server<CapHandle> for MediaServer {
         audio_ring: CapHandle,
         wake: CapHandle,
     ) -> Result<OpenReply, Error> {
-        if max_width == 0 || max_height == 0 || max_width > MAX_VIDEO_WIDTH || max_height > MAX_VIDEO_HEIGHT {
+        if max_width == 0
+            || max_height == 0
+            || max_width > MAX_VIDEO_WIDTH
+            || max_height > MAX_VIDEO_HEIGHT
+        {
             return Err(Error::InvalidArg);
         }
+        // Validate `wake` is a live kernel Notification capability before accepting session.
+        if !matches!(
+            inspect_slot(wake.slot()),
+            Some((ObjectType::Notification, _))
+        ) {
+            return Err(Error::BadMemory);
+        }
+
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap();
         if guard.session.is_some() {
@@ -222,19 +343,38 @@ impl Server<CapHandle> for MediaServer {
         }
 
         let bs_mem = PeerMem::map(bitstream_ring, true).ok_or(Error::BadMemory)?;
-        let bs = unsafe { BitstreamRing::attach(bs_mem.as_mut_ptr(), bs_mem.len()) }.ok_or(Error::BadMemory)?;
+        let bs = unsafe { BitstreamRing::attach(bs_mem.as_mut_ptr(), bs_mem.len()) }
+            .ok_or(Error::BadMemory)?;
 
         let vp_mem = PeerMem::map(video_pool, true).ok_or(Error::BadMemory)?;
-        let vp = unsafe { VideoPool::attach(vp_mem.as_mut_ptr(), vp_mem.len()) }.ok_or(Error::BadMemory)?;
+        let vp = unsafe { VideoPool::attach(vp_mem.as_mut_ptr(), vp_mem.len()) }
+            .ok_or(Error::BadMemory)?;
 
         let ar_mem = PeerMem::map(audio_ring, true).ok_or(Error::BadMemory)?;
-        let ar = unsafe { AudioRing::attach(ar_mem.as_mut_ptr(), ar_mem.len()) }.ok_or(Error::BadMemory)?;
+        let ar = unsafe { AudioRing::attach(ar_mem.as_mut_ptr(), ar_mem.len()) }
+            .ok_or(Error::BadMemory)?;
 
         let pf = from_idl_pixel_fmt(pixel_format)?;
         let pipeline = MediaPipeline::new(pf, max_width, max_height);
-        let info = to_stream_info(pipeline.info(), pf);
+        let stream_info = pipeline.info();
+        let info = to_stream_info(stream_info, pf);
+
+        let pipe = StreamPipe::new();
+        let wake_slot_for_flow = wake.slot();
+        pipe.set_space_callback(move || {
+            let _ = signal_notification(wake_slot_for_flow);
+        });
+
+        let wake_notice = self
+            .death_note
+            .as_ref()
+            .and_then(|note| cap_notice(wake.slot(), note.slot(), 1));
+
+        let id = guard.next_session_id;
+        guard.next_session_id = guard.next_session_id.wrapping_add(1).max(1);
 
         guard.session = Some(ActiveSession {
+            id,
             _bitstream_mem: bs_mem,
             bitstream: bs,
             _video_mem: vp_mem,
@@ -242,11 +382,12 @@ impl Server<CapHandle> for MediaServer {
             _audio_mem: ar_mem,
             audio_ring: ar,
             wake,
+            _wake_notice: wake_notice,
+            pipe,
             pixel_format: pf,
             max_width,
             max_height,
-            buffered: Vec::new(),
-            input_eos: false,
+            stream_info,
             pipeline_opened: false,
             playing: false,
             decode_eos: false,
@@ -256,7 +397,8 @@ impl Server<CapHandle> for MediaServer {
             audio_pts_us: 0,
             dropped_frames: 0,
             decode_errors: 0,
-            pipeline,
+            pipeline: Some(pipeline),
+            pending_reconfig: None,
         });
         cvar.notify_all();
         Ok(OpenReply { info })
@@ -271,26 +413,36 @@ impl Server<CapHandle> for MediaServer {
         }
 
         let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap();
-        let sess = guard.session.as_mut().ok_or(Error::NotOpen)?;
+        let guard = lock.lock().unwrap();
+        let sess = guard.session.as_ref().ok_or(Error::NotOpen)?;
 
-        let mut tmp = [0u8; 16 * 1024];
+        let mut tmp = [0u8; 32 * 1024];
         loop {
-            let room = MAX_BUFFER_BYTES.saturating_sub(sess.buffered.len());
+            let avail = sess.bitstream.readable();
+            if avail == 0 {
+                break;
+            }
+            let room = media_core::stream::STREAM_HIGH_WATER_BYTES
+                .saturating_sub(sess.pipe.unread_bytes());
             if room == 0 {
                 break;
             }
-            let want = tmp.len().min(room);
+            let want = tmp.len().min(avail).min(room);
             let n = sess.bitstream.read(&mut tmp[..want]);
             if n == 0 {
                 break;
             }
-            sess.buffered.extend_from_slice(&tmp[..n]);
+            let _ = sess.pipe.push(&tmp[..n], false);
         }
-        if eos || sess.bitstream.is_eos() {
-            sess.input_eos = true;
+        let ring_empty = sess.bitstream.readable() == 0;
+        if (eos || sess.bitstream.is_eos()) && ring_empty {
+            sess.pipe.set_eos();
         }
-        let buffered_bytes = sess.buffered.len().min(u32::MAX as usize) as u32;
+        let buffered_bytes = sess
+            .pipe
+            .unread_bytes()
+            .saturating_add(sess.bitstream.readable())
+            .min(u32::MAX as usize) as u32;
         cvar.notify_all();
         Ok(PushDataReply { buffered_bytes })
     }
@@ -298,11 +450,19 @@ impl Server<CapHandle> for MediaServer {
     fn seek(&mut self, target_us: u64) -> Result<SeekReply, Error> {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap();
+        // Wait briefly if worker currently owns `pipeline` for an in-flight frame.
+        while guard.session.as_ref().is_some_and(|s| s.pipeline.is_none()) {
+            guard = cvar.wait(guard).unwrap();
+        }
         let sess = guard.session.as_mut().ok_or(Error::NotOpen)?;
         sess.audio_ring.reset();
         sess.decode_eos = false;
         let actual_us = if sess.pipeline_opened {
-            sess.pipeline.seek(target_us).map_err(|_| Error::DecodeError)?
+            if let Some(p) = sess.pipeline.as_mut() {
+                p.seek(target_us).map_err(|_| Error::DecodeError)?
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -323,6 +483,11 @@ impl Server<CapHandle> for MediaServer {
         let (lock, _) = &*self.shared;
         let guard = lock.lock().unwrap();
         let sess = guard.session.as_ref().ok_or(Error::NotOpen)?;
+        let buffered_bytes = sess
+            .pipe
+            .unread_bytes()
+            .saturating_add(sess.bitstream.readable())
+            .min(u32::MAX as usize) as u32;
         let status = Status {
             playing: sess.playing,
             eos: sess.decode_eos,
@@ -330,10 +495,10 @@ impl Server<CapHandle> for MediaServer {
             audio_frames_decoded: sess.audio_frames_decoded,
             video_pts_us: sess.video_pts_us,
             audio_pts_us: sess.audio_pts_us,
-            buffered_bytes: sess.buffered.len().min(u32::MAX as usize) as u32,
+            buffered_bytes,
             dropped_frames: sess.dropped_frames,
             decode_errors: sess.decode_errors,
-            info: to_stream_info(sess.pipeline.info(), sess.pixel_format),
+            info: to_stream_info(sess.stream_info, sess.pixel_format),
         };
         Ok(PollStatusReply { status })
     }
@@ -345,7 +510,11 @@ impl Server<CapHandle> for MediaServer {
         max_height: u32,
         video_pool: CapHandle,
     ) -> Result<ReconfigureVideoReply, Error> {
-        if max_width == 0 || max_height == 0 || max_width > MAX_VIDEO_WIDTH || max_height > MAX_VIDEO_HEIGHT {
+        if max_width == 0
+            || max_height == 0
+            || max_width > MAX_VIDEO_WIDTH
+            || max_height > MAX_VIDEO_HEIGHT
+        {
             return Err(Error::InvalidArg);
         }
         let (lock, cvar) = &*self.shared;
@@ -353,15 +522,20 @@ impl Server<CapHandle> for MediaServer {
         let sess = guard.session.as_mut().ok_or(Error::NotOpen)?;
 
         let vp_mem = PeerMem::map(video_pool, true).ok_or(Error::BadMemory)?;
-        let vp = unsafe { VideoPool::attach(vp_mem.as_mut_ptr(), vp_mem.len()) }.ok_or(Error::BadMemory)?;
+        let vp = unsafe { VideoPool::attach(vp_mem.as_mut_ptr(), vp_mem.len()) }
+            .ok_or(Error::BadMemory)?;
         let pf = from_idl_pixel_fmt(pixel_format)?;
         sess.pixel_format = pf;
         sess.max_width = max_width;
         sess.max_height = max_height;
         sess._video_mem = vp_mem;
         sess.video_pool = vp;
-        sess.pipeline.reconfigure_video(pf, max_width, max_height);
-        let info = to_stream_info(sess.pipeline.info(), pf);
+        if let Some(p) = sess.pipeline.as_mut() {
+            p.reconfigure_video(pf, max_width, max_height);
+        } else {
+            sess.pending_reconfig = Some((pf, max_width, max_height));
+        }
+        let info = to_stream_info(sess.stream_info, pf);
         cvar.notify_all();
         Ok(ReconfigureVideoReply { info })
     }
@@ -369,9 +543,10 @@ impl Server<CapHandle> for MediaServer {
     fn close(&mut self) -> Result<CloseReply, Error> {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap();
-        if guard.session.take().is_none() {
+        let Some(sess) = guard.session.take() else {
             return Err(Error::NotOpen);
-        }
+        };
+        sess.pipe.close();
         cvar.notify_all();
         Ok(CloseReply {})
     }

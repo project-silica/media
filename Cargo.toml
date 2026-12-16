@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/media-ring",
     "crates/libvpx-silica",
+    "crates/libopus-silica",
     "crates/media-core",
     "crates/media-decoder",
     "crates/media-check",
