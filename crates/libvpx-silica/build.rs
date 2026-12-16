@@ -1,10 +1,7 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-
-const LIBVPX_REPO: &str = "https://github.com/webmproject/libvpx.git";
-const LIBVPX_TAG: &str = "v1.15.2";
 
 fn run(cmd: &mut Command, label: &str) {
     let status = cmd.status().unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
@@ -13,61 +10,56 @@ fn run(cmd: &mut Command, label: &str) {
     }
 }
 
-fn find_src_cache(out_dir: &Path) -> PathBuf {
+fn locate_libvpx_src() -> PathBuf {
     if let Ok(p) = env::var("SILICA_LIBVPX_SRC") {
-        return PathBuf::from(p);
+        let dir = PathBuf::from(p);
+        assert!(
+            dir.join("configure").is_file(),
+            "SILICA_LIBVPX_SRC ({}) does not contain libvpx configure",
+            dir.display()
+        );
+        return dir;
     }
-    // Share source checkout across targets inside the Cargo target dir if possible.
-    let mut cur = out_dir.to_path_buf();
-    for _ in 0..5 {
-        if cur.file_name().is_some_and(|n| n == "target") {
-            return cur.join("libvpx-v1.15.2");
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    out_dir.join("libvpx-src")
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let submodule = manifest_dir.join("../../third_party/libvpx");
+    assert!(
+        submodule.join("configure").is_file(),
+        "libvpx submodule missing at {}; run `git submodule update --init third_party/libvpx` or set SILICA_LIBVPX_SRC",
+        submodule.display()
+    );
+    submodule
 }
 
-fn ensure_source(src_dir: &Path) {
-    if src_dir.join("configure").exists() {
-        return;
+fn locate_silica_sysroot() -> PathBuf {
+    if let Ok(p) = env::var("SILICA_SYSROOT") {
+        let dir = PathBuf::from(p);
+        assert!(
+            dir.join("include").is_dir(),
+            "SILICA_SYSROOT ({}) missing include/",
+            dir.display()
+        );
+        return dir;
     }
-    if let Some(parent) = src_dir.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    // Clone into a temporary directory then rename so parallel builds don't race.
-    let tmp = src_dir.with_extension(format!("tmp-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    run(
-        Command::new("git").args([
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            LIBVPX_TAG,
-            LIBVPX_REPO,
-            tmp.to_str().unwrap(),
-        ]),
-        "clone webmproject/libvpx",
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let default = manifest_dir.join("../../../target/sysroot-x86_64-silica");
+    assert!(
+        default.join("include").is_dir(),
+        "Silica sysroot missing at {}; build mlibc sysroot or set SILICA_SYSROOT",
+        default.display()
     );
-    if fs::rename(&tmp, src_dir).is_err() {
-        let _ = fs::remove_dir_all(&tmp);
-        assert!(src_dir.join("configure").exists(), "libvpx source missing after clone");
-    }
+    default
 }
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SILICA_LIBVPX_SRC");
+    println!("cargo:rerun-if-env-changed=SILICA_SYSROOT");
     println!("cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_silica");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
     let is_silica = target.contains("silica");
 
-    let src_dir = find_src_cache(&out_dir);
-    ensure_source(&src_dir);
+    let src_dir = locate_libvpx_src();
 
     let build_dir = out_dir.join("libvpx-build");
     fs::create_dir_all(&build_dir).unwrap();
@@ -77,8 +69,8 @@ fn main() {
         let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).to_string();
 
         let (cc, ar, extra_cflags) = if is_silica {
-            let sysroot = env::var("SILICA_SYSROOT")
-                .unwrap_or_else(|_| "/home/imma/projects/silica/target/sysroot-x86_64-silica".to_string());
+            let sysroot = locate_silica_sysroot();
+            let sysroot = sysroot.display();
             (
                 "clang".to_string(),
                 "llvm-ar".to_string(),
