@@ -1,0 +1,9 @@
+[package]
+name = "libopus-silica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust wrapper around real upstream Xiph libopus 1.5.2 (Opus encoder & decoder for WebRTC mic/voice transmit)."
+
+[dependencies]
+audiopus_sys = { version = "0.2.2", default-features = false, features = ["static"] }

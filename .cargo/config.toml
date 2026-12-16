@@ -5,8 +5,15 @@ rustc-wrapper = ""
 rustflags = []
 
 [env]
-CC_x86_64_unknown_silica = "clang"
-CXX_x86_64_unknown_silica = "clang++"
-AR_x86_64_unknown_silica = "llvm-ar"
-CFLAGS_x86_64_unknown_silica = "--target=x86_64-unknown-none-elf -march=x86-64-v3 -fno-pic -fno-stack-protector -ftls-model=local-exec -D__silica__=1 -D_GNU_SOURCE=1 --sysroot=/home/imma/projects/silica/target/sysroot-x86_64-silica -isystem /home/imma/projects/silica/target/sysroot-x86_64-silica/include"
-CXXFLAGS_x86_64_unknown_silica = "--target=x86_64-unknown-none-elf -march=x86-64-v3 -fno-pic -fno-stack-protector -ftls-model=local-exec -D__silica__=1 -D_GNU_SOURCE=1 -D_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE=1 -D_LIBCPP_USING_GETENTROPY=1 --sysroot=/home/imma/projects/silica/target/sysroot-x86_64-silica -nostdinc++ -isystem /home/imma/projects/silica/target/sysroot-x86_64-silica/include/c++/v1 -isystem /home/imma/projects/silica/target/sysroot-x86_64-silica/include"
+CC_x86_64_unknown_silica = { value = "../target/llvm-silica/bin/clang", relative = true }
+CXX_x86_64_unknown_silica = { value = "../target/llvm-silica/bin/clang++", relative = true }
+AR_x86_64_unknown_silica = { value = "../target/llvm-silica/bin/llvm-ar", relative = true }
+SILICA_CC = { value = "../target/llvm-silica/bin/clang", relative = true }
+SILICA_CXX = { value = "../target/llvm-silica/bin/clang++", relative = true }
+SILICA_AR = { value = "../target/llvm-silica/bin/llvm-ar", relative = true }
+SILICA_SYSROOT = { value = "../target/sysroot-x86_64-unknown-silica", relative = true }
+CMAKE_TOOLCHAIN_FILE_x86_64_unknown_silica = { value = "cmake/silica-x86_64-toolchain.cmake", relative = true }
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+OPUS_NO_PKG_CONFIG = "1"
+CFLAGS_x86_64_unknown_silica = "--target=x86_64-unknown-silica -march=x86-64-v3 -fPIC"
+CXXFLAGS_x86_64_unknown_silica = "--target=x86_64-unknown-silica -march=x86-64-v3 -fPIC"

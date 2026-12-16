@@ -183,7 +183,7 @@ mod source_build {
             // A special define needed for some platforms.
             let asm_platform_define = match target.arch {
                 X86_64 => match target.family {
-                    Unix => "UNIX64",
+                    Unix | TargetFamily::Silica => "UNIX64",
                     TargetFamily::Windows => "WIN64",
                     _ => return None,
                 },
@@ -261,9 +261,7 @@ mod source_build {
         let mut cc_build = cc::Build::new();
 
         let is_silica = matches!(target.os, TargetOs::Silica);
-        if !is_silica {
-            try_compile_nasm(target, &mut cc_build, root);
-        }
+        try_compile_nasm(target, &mut cc_build, root);
 
         cc_build
             .include("upstream/codec/api/wels/")
@@ -271,7 +269,7 @@ mod source_build {
             .cpp(true)
             .warnings(false)
             .files(glob_import(root, ".cpp", "DllEntry.cpp")) // Otherwise fails when compiling on Linux
-            .pic(!is_silica)
+            .pic(true)
             // Upstream sets these two and if we don't we get segmentation faults on Linux and MacOS ... Happy times.
             .flag_if_supported("-fno-strict-aliasing")
             .flag_if_supported("-fembed-bitcode")
@@ -324,13 +322,14 @@ mod source_build {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| {
                     std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
-                        .join("../../../target/sysroot-x86_64-silica")
+                        .join("../../../target/sysroot-x86_64-unknown-silica")
                 });
             assert!(
                 sysroot.join("lib").is_dir(),
                 "Silica sysroot missing at {}; build mlibc sysroot or set SILICA_SYSROOT",
                 sysroot.display()
             );
+            cc_build.flag(format!("--sysroot={}", sysroot.display()));
             println!("cargo:rustc-link-search=native={}/lib", sysroot.display());
             println!("cargo:rustc-link-lib=static=c++");
             println!("cargo:rustc-link-lib=static=c++abi");
