@@ -319,9 +319,19 @@ mod source_build {
 
         println!("cargo:rustc-link-lib=static=openh264_{name}");
         if is_silica {
+            println!("cargo:rerun-if-env-changed=SILICA_SYSROOT");
             let sysroot = std::env::var("SILICA_SYSROOT")
-                .unwrap_or_else(|_| "/home/imma/projects/silica/target/sysroot-x86_64-silica".to_string());
-            println!("cargo:rustc-link-search=native={sysroot}/lib");
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+                        .join("../../../target/sysroot-x86_64-silica")
+                });
+            assert!(
+                sysroot.join("lib").is_dir(),
+                "Silica sysroot missing at {}; build mlibc sysroot or set SILICA_SYSROOT",
+                sysroot.display()
+            );
+            println!("cargo:rustc-link-search=native={}/lib", sysroot.display());
             println!("cargo:rustc-link-lib=static=c++");
             println!("cargo:rustc-link-lib=static=c++abi");
             println!("cargo:rustc-link-lib=static=unwind");
