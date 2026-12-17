@@ -157,7 +157,7 @@ fn spawn_decoder(
         args: [0; 8],
         options: b"name=media-decoder",
     };
-    let child = ChildProc::spawn(&spec)?;
+    let child = ChildProc::spawn(&spec).ok()?;
     Some((child, ep))
 }
 
