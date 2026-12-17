@@ -151,7 +151,7 @@ fn main() {
     let build_dir = out_dir.join("libvpx-build");
     fs::create_dir_all(&build_dir).unwrap();
     let lib_a = build_dir.join("libvpx.a");
-    let stamp = build_dir.join(".silica-vpx-v2-enc-mt-simd.stamp");
+    let stamp = build_dir.join(".silica-vpx-v3-enc-mt-simd-limit.stamp");
 
     if !lib_a.exists() || !stamp.exists() {
         let _ = fs::remove_dir_all(&build_dir);
@@ -165,6 +165,9 @@ fn main() {
 
         let mut cfg = Command::new(staged_src.join("configure"));
         cfg.current_dir(&build_dir);
+        // The largest video that is decoded (`media_ring::MAX_VIDEO_WIDTH` and
+        // `MAX_VIDEO_HEIGHT`).
+        cfg.arg("--size-limit=3840x2160");
 
         if is_silica {
             let sysroot = locate_silica_sysroot(&arch);

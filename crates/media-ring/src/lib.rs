@@ -1,4 +1,4 @@
-//! Shared-memory ring buffers, tear-free seqlock triple-buffered video frame pool,
+//! Shared-memory ring buffers, a tear-free queue of video frames,
 //! full colorimetry YUV (I400/I420/I422/I444, BT.601/709/2020, limited/full) <->
 //! BGRA8888/NV12/I420 conversion, and phase-continuous filtered 48 kHz stereo S16LE
 //! audio resampling with normalized 5.1/7.1 downmix for `silica.media.Session`.
@@ -7,7 +7,10 @@
 //! header/offset against the mapped region's byte length before touching payload bytes,
 //! so a misbehaving peer can never cause out-of-bounds reads or writes.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+mod stretch;
+pub use stretch::TimeStretch;
+
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
 /// Hard maximum video width enforced across the media pipeline (4K UHD).
 pub const MAX_VIDEO_WIDTH: u32 = 3840;
@@ -19,7 +22,7 @@ pub const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const OUTPUT_CHANNELS: u32 = 2;
 /// Minimum required size for `bitstream_ring` and `audio_ring` (64 KiB).
 pub const MIN_RING_BYTES: usize = 64 * 1024;
-/// Default number of triple-buffered video frame slots in `video_pool`.
+/// Default number of frames queued in `video_pool`.
 pub const VIDEO_POOL_SLOTS: usize = 3;
 /// Minimum slots accepted in a dynamically sized `VideoPool`.
 pub const MIN_VIDEO_POOL_SLOTS: usize = 2;
@@ -104,13 +107,26 @@ pub struct BitstreamHeader {
     pub eos: AtomicU32,
     pub write_pos: AtomicU64,
     pub read_pos: AtomicU64,
+    /// Which of the reader's requests (`asked`) the bytes in the ring answer.
     pub generation: AtomicU64,
-    pub _reserved: [u64; 3],
+    /// Where in the input the reader wants the bytes to go on.
+    pub want_offset: AtomicU64,
+    /// Counts the reader's requests.
+    pub asked: AtomicU64,
+    /// Length of the whole input, [`UNKNOWN_LENGTH`] if the writer has none.
+    pub input_len: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<BitstreamHeader>() == 64);
 
+/// [`BitstreamHeader::input_len`] of an input whose length is not known.
+pub const UNKNOWN_LENGTH: u64 = u64::MAX;
+
 /// SPSC shared-memory bitstream ring (caller writes compressed bytes, decoder reads).
+///
+/// The reader may ask for the input from another offset ([`Self::ask`]). What
+/// is in the ring is then of no use to it, and it reads nothing until the
+/// writer answers ([`Self::restart`]), which alone moves both cursors.
 pub struct BitstreamRing {
     base: *mut u8,
     total_len: usize,
@@ -139,7 +155,10 @@ impl BitstreamRing {
         hdr.eos.store(0, Ordering::Relaxed);
         hdr.write_pos.store(0, Ordering::Relaxed);
         hdr.read_pos.store(0, Ordering::Relaxed);
-        hdr.generation.store(1, Ordering::Release);
+        hdr.want_offset.store(0, Ordering::Relaxed);
+        hdr.asked.store(0, Ordering::Relaxed);
+        hdr.input_len.store(UNKNOWN_LENGTH, Ordering::Relaxed);
+        hdr.generation.store(0, Ordering::Release);
         Some(Self {
             base,
             total_len: len,
@@ -226,12 +245,16 @@ impl BitstreamRing {
         self.header().eos.store(u32::from(eos), Ordering::Release);
     }
 
+    /// Consumer: the producer has written the input to its end.
     pub fn is_eos(&self) -> bool {
-        self.header().eos.load(Ordering::Acquire) != 0
+        self.answered() && self.header().eos.load(Ordering::Acquire) != 0
     }
 
     /// Consumer: read up to `dst.len()` bytes from the ring.
     pub fn read(&self, dst: &mut [u8]) -> usize {
+        if !self.answered() {
+            return 0;
+        }
         let hdr = self.header();
         let w = hdr.write_pos.load(Ordering::Acquire);
         let r = hdr.read_pos.load(Ordering::Relaxed);
@@ -253,13 +276,49 @@ impl BitstreamRing {
         n
     }
 
-    /// Reset cursors on seek/flush.
-    pub fn reset(&self) {
+    /// Consumer: ask for the input from `offset` on. Nothing is read until
+    /// the producer has restarted there.
+    pub fn ask(&self, offset: u64) {
         let hdr = self.header();
-        let w = hdr.write_pos.load(Ordering::Acquire);
-        hdr.read_pos.store(w, Ordering::Release);
-        hdr.eos.store(0, Ordering::Release);
-        hdr.generation.fetch_add(1, Ordering::AcqRel);
+        hdr.want_offset.store(offset, Ordering::Relaxed);
+        hdr.asked.fetch_add(1, Ordering::Release);
+    }
+
+    /// Producer: the request not answered yet, as what to give
+    /// [`Self::restart`] and the offset wanted.
+    pub fn asked(&self) -> Option<(u64, u64)> {
+        let hdr = self.header();
+        let asked = hdr.asked.load(Ordering::Acquire);
+        (asked != hdr.generation.load(Ordering::Relaxed))
+            .then(|| (asked, hdr.want_offset.load(Ordering::Relaxed)))
+    }
+
+    /// Producer: empty the ring. What is written from now on answers `asked`.
+    pub fn restart(&self, asked: u64) {
+        let hdr = self.header();
+        hdr.write_pos.store(0, Ordering::Relaxed);
+        hdr.read_pos.store(0, Ordering::Relaxed);
+        hdr.eos.store(0, Ordering::Relaxed);
+        hdr.generation.store(asked, Ordering::Release);
+    }
+
+    /// Consumer: what is in the ring is what it asked for.
+    pub fn answered(&self) -> bool {
+        let hdr = self.header();
+        hdr.generation.load(Ordering::Acquire) == hdr.asked.load(Ordering::Relaxed)
+    }
+
+    /// Producer: the length of the whole input, if it is known.
+    pub fn set_input_len(&self, len: Option<u64>) {
+        self.header()
+            .input_len
+            .store(len.unwrap_or(UNKNOWN_LENGTH), Ordering::Release);
+    }
+
+    /// Consumer: the length of the whole input, if it is known.
+    pub fn input_len(&self) -> Option<u64> {
+        let len = self.header().input_len.load(Ordering::Acquire);
+        (len != UNKNOWN_LENGTH).then_some(len)
     }
 }
 
@@ -271,7 +330,7 @@ pub struct VideoPoolHeader {
     pub slot_count: AtomicU32,
     pub slot_bytes: AtomicU32,
     pub pixel_format: AtomicU32,
-    pub latest_slot: AtomicU32,
+    pub _pad: u32,
     pub published_seq: AtomicU64,
     pub consumed_seq: AtomicU64,
     pub _reserved: [u64; 3],
@@ -341,7 +400,7 @@ impl VideoPool {
         max_height: u32,
         slots: usize,
     ) -> Option<usize> {
-        if slots < MIN_VIDEO_POOL_SLOTS || slots > 8 {
+        if !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slots) {
             return None;
         }
         let payload = pixel_format.frame_bytes(max_width, max_height)?;
@@ -361,7 +420,7 @@ impl VideoPool {
         Some(bits.max(12))
     }
 
-    /// Initialize a fresh triple-buffered `VideoPool` in caller-owned memory.
+    /// Initialize an empty `VideoPool` in caller-owned memory.
     ///
     /// # Safety
     /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes.
@@ -382,8 +441,7 @@ impl VideoPool {
         if base.is_null()
             || len < 4096
             || !(base as usize).is_multiple_of(64)
-            || slot_count < MIN_VIDEO_POOL_SLOTS
-            || slot_count > 8
+            || !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slot_count)
         {
             return None;
         }
@@ -398,7 +456,6 @@ impl VideoPool {
         hdr.slot_bytes.store(slot_bytes as u32, Ordering::Relaxed);
         hdr.pixel_format
             .store(pixel_format as u32, Ordering::Relaxed);
-        hdr.latest_slot.store(0, Ordering::Relaxed);
         hdr.published_seq.store(0, Ordering::Relaxed);
         hdr.consumed_seq.store(0, Ordering::Release);
         for s in 0..slot_count {
@@ -439,8 +496,7 @@ impl VideoPool {
         let slots = hdr.slot_count.load(Ordering::Acquire) as usize;
         let slot_bytes = hdr.slot_bytes.load(Ordering::Acquire) as usize;
         let pixel_format = PixelFmt::from_u32(hdr.pixel_format.load(Ordering::Acquire))?;
-        if slots < MIN_VIDEO_POOL_SLOTS
-            || slots > 8
+        if !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slots)
             || slot_bytes <= 64
             || !slot_bytes.is_multiple_of(64)
         {
@@ -525,59 +581,83 @@ impl VideoPool {
 
         // End seqlock write section (even).
         sh.seqlock.store(odd.wrapping_add(1), Ordering::Release);
-        hdr.latest_slot.store(slot_idx as u32, Ordering::Relaxed);
         hdr.published_seq.store(next_seq, Ordering::Release);
         Some(next_seq)
     }
 
-    /// Consumer (browser/player): read the latest published frame tear-free via seqlock
-    /// if its sequence > `last_seq`.
-    pub fn read_latest(&self, last_seq: u64, dst: &mut Vec<u8>) -> Option<VideoFrameMeta> {
+    /// Producer: whether a slot is free, so that publishing replaces no frame
+    /// the consumer has not read.
+    pub fn has_room(&self) -> bool {
         let hdr = self.header();
-        for _ in 0..4 {
-            let pub_seq = hdr.published_seq.load(Ordering::Acquire);
-            if pub_seq == 0 || pub_seq <= last_seq {
-                return None;
-            }
-            let slot_idx = (hdr.latest_slot.load(Ordering::Acquire) as usize) % self.slot_count;
-            let sh = self.slot_header(slot_idx);
+        let published = hdr.published_seq.load(Ordering::Relaxed);
+        let consumed = hdr.consumed_seq.load(Ordering::Acquire);
+        published.saturating_sub(consumed) < self.slot_count as u64
+    }
 
-            let sl1 = sh.seqlock.load(Ordering::Acquire);
-            if sl1 & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            let seq = sh.seq.load(Ordering::Acquire);
-            if seq <= last_seq {
-                return None;
-            }
-            let data_len =
-                (sh.data_len.load(Ordering::Acquire) as usize).min(self.max_payload_bytes());
-            let Some(pixel_format) = PixelFmt::from_u32(sh.pixel_format.load(Ordering::Acquire))
-            else {
-                continue;
-            };
-            let meta = VideoFrameMeta {
-                seq,
-                pts_us: sh.pts_us.load(Ordering::Acquire),
-                width: sh.width.load(Ordering::Acquire),
-                height: sh.height.load(Ordering::Acquire),
-                stride: sh.stride.load(Ordering::Acquire),
-                pixel_format,
-                data_len,
-            };
-            dst.resize(data_len, 0);
-            unsafe {
-                volatile_copy_from(dst, self.slot_payload_ptr(slot_idx));
-            }
-            fence(Ordering::Acquire);
-            let sl2 = sh.seqlock.load(Ordering::Acquire);
-            if sl1 == sl2 {
-                hdr.consumed_seq.store(seq, Ordering::Release);
-                return Some(meta);
-            }
+    /// Producer, while the consumer does not read: forget what it has not read.
+    pub fn discard_unread(&self) {
+        let hdr = self.header();
+        hdr.consumed_seq
+            .store(hdr.published_seq.load(Ordering::Relaxed), Ordering::Release);
+    }
+
+    /// Consumer: presentation time of the next frame, without taking it.
+    pub fn next_pts_us(&self) -> Option<u64> {
+        let seq = self.next_seq()?;
+        Some(
+            self.slot_header(self.slot_of(seq))
+                .pts_us
+                .load(Ordering::Acquire),
+        )
+    }
+
+    fn next_seq(&self) -> Option<u64> {
+        let hdr = self.header();
+        let consumed = hdr.consumed_seq.load(Ordering::Relaxed);
+        (hdr.published_seq.load(Ordering::Acquire) > consumed).then(|| consumed.wrapping_add(1))
+    }
+
+    fn slot_of(&self, seq: u64) -> usize {
+        (seq.wrapping_sub(1) % self.slot_count as u64) as usize
+    }
+
+    /// Consumer: take the next frame, its pixels into `dst`, and free its slot.
+    /// `None` if there is none, or if the producer did not keep to the pool's
+    /// rules and the frame cannot be read; its slot is free then as well.
+    pub fn take_next(&self, dst: &mut Vec<u8>) -> Option<VideoFrameMeta> {
+        let seq = self.next_seq()?;
+        let slot_idx = self.slot_of(seq);
+        let sh = self.slot_header(slot_idx);
+        let before = sh.seqlock.load(Ordering::Acquire);
+        let data_len = (sh.data_len.load(Ordering::Acquire) as usize).min(self.max_payload_bytes());
+        let pixel_format = PixelFmt::from_u32(sh.pixel_format.load(Ordering::Acquire));
+        let (width, height) = (
+            sh.width.load(Ordering::Acquire),
+            sh.height.load(Ordering::Acquire),
+        );
+        let (pts_us, stride) = (
+            sh.pts_us.load(Ordering::Acquire),
+            sh.stride.load(Ordering::Acquire),
+        );
+        dst.resize(data_len, 0);
+        unsafe {
+            volatile_copy_from(dst, self.slot_payload_ptr(slot_idx));
         }
-        None
+        fence(Ordering::Acquire);
+        let whole = before & 1 == 0 && sh.seqlock.load(Ordering::Acquire) == before;
+        self.header().consumed_seq.store(seq, Ordering::Release);
+        let pixel_format = pixel_format?;
+        // What the sizes say has to be there.
+        let fits = pixel_format.frame_bytes(width, height) == Some(data_len);
+        (whole && fits).then_some(VideoFrameMeta {
+            seq,
+            pts_us,
+            width,
+            height,
+            stride,
+            pixel_format,
+            data_len,
+        })
     }
 }
 
@@ -592,7 +672,10 @@ pub struct AudioRingHeader {
     pub _pad: u32,
     pub write_frame: AtomicU64,
     pub read_frame: AtomicU64,
-    pub pts_us: AtomicU64,
+    /// The presentation time frame 0 of the ring would have had, in
+    /// microseconds and possibly before 0: one number, so that the time of
+    /// any frame follows from its place.
+    pub origin_us: AtomicI64,
     pub _reserved: [u64; 2],
 }
 
@@ -629,7 +712,7 @@ impl AudioRing {
             .store(capacity_frames as u32, Ordering::Relaxed);
         hdr.write_frame.store(0, Ordering::Relaxed);
         hdr.read_frame.store(0, Ordering::Relaxed);
-        hdr.pts_us.store(0, Ordering::Release);
+        hdr.origin_us.store(0, Ordering::Release);
         Some(Self {
             base,
             capacity_frames,
@@ -675,8 +758,17 @@ impl AudioRing {
         self.capacity_frames.saturating_sub(self.readable_frames())
     }
 
-    pub fn last_pts_us(&self) -> u64 {
-        self.header().pts_us.load(Ordering::Acquire)
+    fn frames_to_us(frames: u64) -> i64 {
+        (u128::from(frames) * 1_000_000 / u128::from(OUTPUT_SAMPLE_RATE_HZ)) as i64
+    }
+
+    /// Consumer: presentation time of the next frame it reads.
+    pub fn next_pts_us(&self) -> i64 {
+        let hdr = self.header();
+        let read = hdr.read_frame.load(Ordering::Relaxed);
+        hdr.origin_us
+            .load(Ordering::Acquire)
+            .saturating_add(Self::frames_to_us(read))
     }
 
     /// Producer (decoder): write stereo interleaved `i16` samples (`src.len()` must be even).
@@ -707,7 +799,10 @@ impl AudioRing {
                 volatile_copy_to(self.base.add(64), &bytes[first..]);
             }
         }
-        hdr.pts_us.store(pts_us, Ordering::Relaxed);
+        hdr.origin_us.store(
+            (pts_us as i64).saturating_sub(Self::frames_to_us(w)),
+            Ordering::Relaxed,
+        );
         hdr.write_frame
             .store(w.wrapping_add(n as u64), Ordering::Release);
         n
@@ -821,14 +916,10 @@ pub fn yuv_to_bgra8888(
         let dst_row = &mut out[row * width * 4..(row + 1) * width * 4];
         match layout {
             ChromaLayout::I400 => {
-                for col in 0..width {
-                    let yv = (i32::from(y_row[col]) - y_off).max(0);
+                for (luma, pixel) in y_row.iter().zip(dst_row.as_chunks_mut().0) {
+                    let yv = (i32::from(*luma) - y_off).max(0);
                     let gray = ((cy * yv + 128) >> 8).clamp(0, 255) as u8;
-                    let o = col * 4;
-                    dst_row[o] = gray;
-                    dst_row[o + 1] = gray;
-                    dst_row[o + 2] = gray;
-                    dst_row[o + 3] = 255;
+                    *pixel = [gray, gray, gray, 255];
                 }
             }
             ChromaLayout::I420 | ChromaLayout::I422 | ChromaLayout::I444 => {
@@ -843,8 +934,9 @@ pub fn yuv_to_bgra8888(
                 };
                 let u_line = &u[uv_row * u_stride..];
                 let v_line = &v[uv_row * v_stride..];
-                for col in 0..width {
-                    let yv = (i32::from(y_row[col]) - y_off).max(0);
+                for (col, (luma, pixel)) in y_row.iter().zip(dst_row.as_chunks_mut().0).enumerate()
+                {
+                    let yv = (i32::from(*luma) - y_off).max(0);
                     let cidx = col >> x_shift;
                     let uv = i32::from(u_line[cidx]) - 128;
                     let vv = i32::from(v_line[cidx]) - 128;
@@ -852,11 +944,7 @@ pub fn yuv_to_bgra8888(
                     let r = ((c + crv * vv + 128) >> 8).clamp(0, 255) as u8;
                     let g = ((c - cgu * uv - cgv * vv + 128) >> 8).clamp(0, 255) as u8;
                     let b = ((c + cbu * uv + 128) >> 8).clamp(0, 255) as u8;
-                    let o = col * 4;
-                    dst_row[o] = b;
-                    dst_row[o + 1] = g;
-                    dst_row[o + 2] = r;
-                    dst_row[o + 3] = 255;
+                    *pixel = [b, g, r, 255];
                 }
             }
         }
@@ -1115,6 +1203,7 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
 #[derive(Clone, Debug)]
 pub struct AudioResampler {
     src_rate_hz: u32,
+    dst_rate_hz: u32,
     phase: f64,
     hist: [(f32, f32); 4],
     lp: (f32, f32),
@@ -1129,8 +1218,14 @@ impl Default for AudioResampler {
 
 impl AudioResampler {
     pub fn new(src_rate_hz: u32) -> Self {
+        Self::to_rate(src_rate_hz, OUTPUT_SAMPLE_RATE_HZ)
+    }
+
+    /// One whose output has another rate than `48_000 Hz`.
+    pub fn to_rate(src_rate_hz: u32, dst_rate_hz: u32) -> Self {
         Self {
             src_rate_hz: src_rate_hz.max(1),
+            dst_rate_hz: dst_rate_hz.max(1),
             phase: 0.0,
             hist: [(0.0, 0.0); 4],
             lp: (0.0, 0.0),
@@ -1171,7 +1266,7 @@ impl AudioResampler {
     }
 
     /// Resample one packet of `interleaved_f32` (`src_rate_hz`, `src_channels`) into
-    /// `48_000 Hz` stereo interleaved `i16` while maintaining continuous phase across packets.
+    /// the output's rate as stereo interleaved `i16` while maintaining continuous phase across packets.
     pub fn process(
         &mut self,
         interleaved_f32: &[f32],
@@ -1189,7 +1284,7 @@ impl AudioResampler {
         }
         let src_frames = interleaved_f32.len() / src_channels;
 
-        if src_rate_hz == OUTPUT_SAMPLE_RATE_HZ {
+        if src_rate_hz == self.dst_rate_hz {
             out.reserve(src_frames * 2);
             for f in 0..src_frames {
                 let (l, r) = downmix_frame_to_stereo(
@@ -1201,9 +1296,9 @@ impl AudioResampler {
             return;
         }
 
-        let step = src_rate_hz as f64 / OUTPUT_SAMPLE_RATE_HZ as f64;
-        let alpha = if src_rate_hz > OUTPUT_SAMPLE_RATE_HZ {
-            (OUTPUT_SAMPLE_RATE_HZ as f32 / src_rate_hz as f32 * 0.85).clamp(0.05, 0.95)
+        let step = src_rate_hz as f64 / self.dst_rate_hz as f64;
+        let alpha = if src_rate_hz > self.dst_rate_hz {
+            (self.dst_rate_hz as f32 / src_rate_hz as f32 * 0.85).clamp(0.05, 0.95)
         } else {
             1.0
         };
@@ -1361,11 +1456,27 @@ mod tests {
             .unwrap();
         assert_eq!(seq, 1);
         let mut read_back = Vec::new();
-        let meta = pool.read_latest(0, &mut read_back).unwrap();
-        assert_eq!(meta.seq, 1);
-        assert_eq!(meta.pts_us, 12345);
+        assert_eq!(pool.next_pts_us(), Some(12345));
+        let meta = pool.take_next(&mut read_back).unwrap();
+        assert_eq!((meta.seq, meta.pts_us), (1, 12345));
         assert_eq!(read_back, bgra709);
-        assert!(pool.read_latest(1, &mut read_back).is_none());
+        assert!(pool.take_next(&mut read_back).is_none());
+
+        // Frames are a queue: each is read once, in order, and none replaced
+        // while there is no room.
+        for pts in 0..pool.slot_count() as u64 {
+            assert!(pool.has_room());
+            pool.publish_frame(pts, 4, 4, 16, PixelFmt::Bgra8888, &bgra709);
+        }
+        assert!(!pool.has_room());
+        assert_eq!(pool.take_next(&mut read_back).unwrap().pts_us, 0);
+        assert!(pool.has_room());
+        pool.discard_unread();
+        assert_eq!(pool.next_pts_us(), None);
+        // A frame that says it is larger than what it brings is not given out.
+        pool.publish_frame(9, 400, 400, 1600, PixelFmt::Bgra8888, &bgra709);
+        assert!(pool.take_next(&mut read_back).is_none());
+        assert!(pool.has_room() && pool.next_pts_us().is_none());
 
         let mut nv12 = Vec::new();
         yuv420p8_to_nv12(&y, 4, &u, 2, &v, 2, 4, 4, &mut nv12);

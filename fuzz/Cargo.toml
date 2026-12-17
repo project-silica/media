@@ -11,6 +11,8 @@ cargo-fuzz = true
 
 [patch.crates-io]
 openh264-sys2 = { path = "../patches/openh264-sys2" }
+symphonia-format-isomp4 = { path = "../patches/symphonia-format-isomp4" }
+symphonia-format-mkv = { path = "../patches/symphonia-format-mkv" }
 
 [dependencies]
 libfuzzer-sys = "0.4"

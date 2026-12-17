@@ -91,7 +91,7 @@ impl Av1Decoder {
     }
 
     pub fn flush(&mut self) {
-        if let Some(ctx) = self.ctx.clone() {
+        if let Some(ctx) = self.ctx {
             unsafe { dav1d_flush(ctx) };
         }
     }
@@ -104,7 +104,7 @@ impl Av1Decoder {
         max_width: u32,
         max_height: u32,
     ) -> Result<Vec<Av1Frame>, i32> {
-        let Some(ctx) = self.ctx.clone() else {
+        let Some(ctx) = self.ctx else {
             return Err(-1);
         };
         if packet.is_empty() {
@@ -122,7 +122,7 @@ impl Av1Decoder {
 
         let mut frames = Vec::new();
         loop {
-            let send_rc = unsafe { dav1d_send_data(Some(ctx.clone()), NonNull::new(&mut data)) };
+            let send_rc = unsafe { dav1d_send_data(Some(ctx), NonNull::new(&mut data)) };
             if send_rc.0 < 0 && send_rc.0 != -(libc::EAGAIN as c_int) {
                 unsafe { dav1d_data_unref(NonNull::new(&mut data)) };
                 return Err(send_rc.0);
@@ -150,7 +150,7 @@ impl Av1Decoder {
 
     /// Drain all remaining buffered pictures at end-of-stream.
     pub fn drain(&mut self, max_width: u32, max_height: u32) -> Result<Vec<Av1Frame>, i32> {
-        let Some(ctx) = self.ctx.clone() else {
+        let Some(ctx) = self.ctx else {
             return Ok(Vec::new());
         };
         let mut frames = Vec::new();
@@ -167,7 +167,7 @@ impl Av1Decoder {
     ) -> Result<(), i32> {
         loop {
             let mut pic = Dav1dPicture::default();
-            let rc = unsafe { dav1d_get_picture(Some(ctx.clone()), NonNull::new(&mut pic)) };
+            let rc = unsafe { dav1d_get_picture(Some(*ctx), NonNull::new(&mut pic)) };
             if rc.0 == -(libc::EAGAIN as c_int) {
                 break;
             }
@@ -502,8 +502,11 @@ pub fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
                         if let Ok(alpha_img) =
                             decode_avif_alpha_plane(&idx, aid, bytes, decoded.width, decoded.height)
                         {
-                            for i in 0..(decoded.width as usize * decoded.height as usize) {
-                                decoded.bgra[i * 4 + 3] = alpha_img[i];
+                            for (pixel, alpha) in
+                                decoded.bgra.as_chunks_mut().0.iter_mut().zip(&alpha_img)
+                            {
+                                let [_, _, _, a] = pixel;
+                                *a = *alpha;
                             }
                         }
                         break;
@@ -700,25 +703,28 @@ fn decode_avif_alpha_plane(
 
 fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedImage {
     // 1. Clean aperture crop (`clap`).
-    if let Some((cw, ch, ho, vo)) = xform.clap {
-        if cw > 0 && ch > 0 && cw <= img.width && ch <= img.height {
-            let x0 = ((img.width as i64 - cw as i64) / 2 + i64::from(ho))
-                .clamp(0, (img.width - cw) as i64) as usize;
-            let y0 = ((img.height as i64 - ch as i64) / 2 + i64::from(vo))
-                .clamp(0, (img.height - ch) as i64) as usize;
-            let mut cropped = vec![0u8; cw as usize * ch as usize * 4];
-            for row in 0..ch as usize {
-                let src = ((y0 + row) * img.width as usize + x0) * 4;
-                let dst = row * cw as usize * 4;
-                cropped[dst..dst + cw as usize * 4]
-                    .copy_from_slice(&img.bgra[src..src + cw as usize * 4]);
-            }
-            img = DecodedImage {
-                width: cw,
-                height: ch,
-                bgra: cropped,
-            };
+    if let Some((cw, ch, ho, vo)) = xform.clap
+        && cw > 0
+        && ch > 0
+        && cw <= img.width
+        && ch <= img.height
+    {
+        let x0 = ((img.width as i64 - cw as i64) / 2 + i64::from(ho))
+            .clamp(0, (img.width - cw) as i64) as usize;
+        let y0 = ((img.height as i64 - ch as i64) / 2 + i64::from(vo))
+            .clamp(0, (img.height - ch) as i64) as usize;
+        let mut cropped = vec![0u8; cw as usize * ch as usize * 4];
+        for row in 0..ch as usize {
+            let src = ((y0 + row) * img.width as usize + x0) * 4;
+            let dst = row * cw as usize * 4;
+            cropped[dst..dst + cw as usize * 4]
+                .copy_from_slice(&img.bgra[src..src + cw as usize * 4]);
         }
+        img = DecodedImage {
+            width: cw,
+            height: ch,
+            bgra: cropped,
+        };
     }
 
     // 2. Rotation (`irot`: angle * 90 deg counter-clockwise).
@@ -1083,14 +1089,14 @@ fn parse_iloc(iloc: &[u8], file_len: usize, _idat_off: Option<usize>, idx: &mut 
             let Some(ext_len) = read_be_n(iloc, &mut off, length_size) else {
                 break;
             };
-            if construction_method == 0 && ext_len > 0 {
-                if let Some(total_off) = base_offset.checked_add(ext_off)
-                    && total_off
-                        .checked_add(ext_len)
-                        .is_some_and(|end| end <= file_len)
-                {
-                    extents.push((total_off, ext_len));
-                }
+            if construction_method == 0
+                && ext_len > 0
+                && let Some(total_off) = base_offset.checked_add(ext_off)
+                && total_off
+                    .checked_add(ext_len)
+                    .is_some_and(|end| end <= file_len)
+            {
+                extents.push((total_off, ext_len));
             }
         }
         if !extents.is_empty() {
