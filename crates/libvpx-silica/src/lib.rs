@@ -65,6 +65,14 @@ struct vpx_codec_ctx_t {
 }
 
 #[repr(C)]
+struct vpx_codec_stream_info_t {
+    sz: c_uint,
+    w: c_uint,
+    h: c_uint,
+    is_kf: c_uint,
+}
+
+#[repr(C)]
 struct vpx_codec_dec_cfg_t {
     threads: c_uint,
     w: c_uint,
@@ -224,6 +232,12 @@ unsafe extern "C" {
         ver: c_int,
     ) -> c_int;
     fn vpx_codec_destroy(ctx: *mut vpx_codec_ctx_t) -> c_int;
+    fn vpx_codec_peek_stream_info(
+        iface: *mut vpx_codec_iface_t,
+        data: *const u8,
+        data_sz: c_uint,
+        si: *mut vpx_codec_stream_info_t,
+    ) -> c_int;
     fn vpx_codec_decode(
         ctx: *mut vpx_codec_ctx_t,
         data: *const u8,
@@ -349,6 +363,24 @@ impl VpxDecoder {
         })
     }
 
+    /// The size of the picture in `packet` if it is a key frame.
+    fn key_frame_size(&self, packet: &[u8]) -> Option<(u32, u32)> {
+        let mut info = vpx_codec_stream_info_t {
+            sz: core::mem::size_of::<vpx_codec_stream_info_t>() as c_uint,
+            w: 0,
+            h: 0,
+            is_kf: 0,
+        };
+        let rc = unsafe {
+            let iface = match self.codec {
+                VpxCodec::Vp8 => vpx_codec_vp8_dx(),
+                VpxCodec::Vp9 => vpx_codec_vp9_dx(),
+            };
+            vpx_codec_peek_stream_info(iface, packet.as_ptr(), packet.len() as c_uint, &mut info)
+        };
+        (rc == 0 && info.is_kf != 0).then_some((info.w, info.h))
+    }
+
     /// Flush all buffered reference frames on seek by cleanly reinitializing the codec context.
     pub fn reset(&mut self) -> Result<(), i32> {
         let fresh = Self::init_ctx(self.codec)?;
@@ -371,12 +403,17 @@ impl VpxDecoder {
         if packet.is_empty() || packet.len() > u32::MAX as usize {
             return Err(-1);
         }
+        // VP8 makes room for what a key frame says it needs before it looks at
+        // more. VP9 is built with a limit.
+        if let Some((width, height)) = self.key_frame_size(packet)
+            && (width > max_width || height > max_height)
+        {
+            return Err(-1);
+        }
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
         if self.pts_map.len() > 256 {
-            if let Some(&oldest) = self.pts_map.keys().next() {
-                self.pts_map.remove(&oldest);
-            }
+            self.pts_map.pop_first();
         }
         self.pts_map.insert(token, pts_us);
 

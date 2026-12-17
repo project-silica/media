@@ -5,7 +5,7 @@ Capability-native, zero-authority media demuxing and decoding sandbox for Silica
 ## Security & Resource Model
 
 - **Zero ambient authority:** `media-decoder` holds **only** its `silica.media.Session` server endpoint at `slots::FIRST_GRANT + 0` — zero filesystem, zero network, zero UI, zero audio, and zero device capabilities.
-- **Caller-paid shared memory (Move #3):** Bitstream input (`BitstreamRing`), triple-buffered video frames (`VideoPool`, `BGRA8888` or `NV12`), and 48 kHz stereo S16LE audio (`AudioRing`) all live in caller-lent `Frame` capabilities.
+- **Caller-paid shared memory (Move #3):** Bitstream input (`BitstreamRing`), a queue of video frames (`VideoPool`, `BGRA8888` or `NV12`), and 48 kHz stereo S16LE audio (`AudioRing`) all live in caller-lent `Frame` capabilities.
 - **Zero idle wakeups (Move #2):** While paused or awaiting input, the decoder parks on its IPC endpoint and `Condvar` with strictly zero timers or polling; output readiness signals the caller's `Notification`.
 - **O(1) fault isolation:** Any crash or memory fault in a C/C++ codec delivers a kernel fault message (`FAULT_BADGE | child_id`) to the caller, which revokes the decoder's `Untyped` to reclaim 100% of its memory in O(1) and respawns a clean decoder without affecting any browser tab.
 - **Hard input ceilings:** Max video resolution `3840x2160` (4K UHD), max compressed packet `8 MiB`, streaming sliding-window `StreamPipe` (`4 MiB` bounded window, supports streams > `32 MiB` with backpressure).

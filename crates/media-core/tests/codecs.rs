@@ -445,7 +445,7 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
                 }
             }
         }
-        prod.set_eos();
+        prod.push(&[], true);
     });
 
     let mut sp = MediaPipeline::new(PixelFmt::Bgra8888, 1280, 720);
@@ -479,4 +479,34 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
             "seek must return microseconds, not raw ms ticks: {actual_us}"
         );
     }
+}
+
+/// Files the fuzzer made: sums that overflowed, pictures of gigabytes, and
+/// files of a few kilobytes that claim billions of packets. They end, soon.
+#[test]
+fn files_that_claim_too_much_end_soon() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hostile");
+    let mut files = 0;
+    for file in fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        let began = std::time::Instant::now();
+        let mut pipe = MediaPipeline::new(PixelFmt::Bgra8888, 1920, 1080);
+        if pipe.open_bytes(fs::read(&path).unwrap()).is_ok() {
+            let end = pipe.info().duration_us;
+            for target in [None, Some(end / 2), Some(end), Some(0), Some(u64::MAX)] {
+                if target.is_some_and(|target| pipe.seek(target).is_err()) {
+                    continue;
+                }
+                for _ in 0..8 {
+                    if let DecodedOutput::EndOfStream | DecodedOutput::NeedMoreData = pipe.step() {
+                        break;
+                    }
+                }
+            }
+        }
+        let took = began.elapsed();
+        assert!(took.as_secs() < 10, "{} took {took:?}", path.display());
+        files += 1;
+    }
+    assert_eq!(files, 15);
 }

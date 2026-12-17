@@ -27,23 +27,32 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "silica")]
 use std::fs;
 #[cfg(target_os = "silica")]
-use std::time::Duration;
-
 #[cfg(target_os = "silica")]
 fn decode_stream_over_ipc(
     client: &mut session::Client<NativeChannel, CapHandle>,
     bitstream_mem: &OwnedMem,
-    bitstream_ring: &BitstreamRing,
     video_mem: &OwnedMem,
-    video_pool: &VideoPool,
     audio_mem: &OwnedMem,
-    audio_ring: &AudioRing,
     wake: &OwnedObject,
     data: &[u8],
     pixel_fmt: PixelFormat,
 ) -> Result<(u64, u64, Vec<u8>, Vec<i16>), String> {
-    bitstream_ring.reset();
-    audio_ring.reset();
+    let ring_fmt = match pixel_fmt {
+        PixelFormat::Nv12 => PixelFmt::Nv12,
+        _ => PixelFmt::Bgra8888,
+    };
+    // SAFETY: the memory is this process's, and no decoder has it yet.
+    let (bitstream_ring, video_pool, audio_ring) = unsafe {
+        (
+            BitstreamRing::init(bitstream_mem.as_mut_ptr(), bitstream_mem.len()),
+            VideoPool::init(video_mem.as_mut_ptr(), video_mem.len(), ring_fmt),
+            AudioRing::init(audio_mem.as_mut_ptr(), audio_mem.len()),
+        )
+    };
+    let bitstream_ring = bitstream_ring.ok_or("bitstream ring")?;
+    let video_pool = video_pool.ok_or("video pool")?;
+    let audio_ring = audio_ring.ok_or("audio ring")?;
+    bitstream_ring.set_input_len(Some(data.len() as u64));
 
     let bs_cap = bitstream_mem.derive_frame(true).ok_or("derive bitstream")?;
     let vp_cap = video_mem.derive_frame(true).ok_or("derive video")?;
@@ -66,65 +75,55 @@ fn decode_stream_over_ipc(
         .set_playing(true)
         .map_err(|e| format!("set_playing failed: {e:?}"))?;
 
-    // Stream input bytes into the caller-lent bitstream ring.
     let mut off = 0usize;
-    while off < data.len() {
-        let wrote = bitstream_ring.write(&data[off..]);
-        off += wrote;
-        let is_eos = off >= data.len();
-        if is_eos {
-            bitstream_ring.set_eos(true);
-        }
-        client
-            .push_data(wrote as u32, is_eos)
-            .map_err(|e| format!("push_data failed: {e:?}"))?;
-        if wrote == 0 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    let mut last_seq = 0u64;
     let mut last_pixels = Vec::new();
+    let mut frames = 0u64;
+    let mut last_pts = None;
     let mut pcm_out = Vec::new();
+    let mut heard = 0u64;
     let mut pcm_tmp = [0i16; 4096];
 
-    for _ in 0..400 {
-        let _ = wait_notification(wake.slot(), WaitMode::TimeoutNs(20_000_000));
-        if let Some(meta) = video_pool.read_latest(last_seq, &mut last_pixels) {
-            last_seq = meta.seq;
+    for _ in 0..4000 {
+        if let Some((asked, offset)) = bitstream_ring.asked() {
+            bitstream_ring.restart(asked);
+            off = offset as usize;
+        }
+        let wrote = bitstream_ring.write(&data[off..]);
+        off += wrote;
+        if off == data.len() && bitstream_ring.asked().is_none() {
+            bitstream_ring.set_eos(true);
+        }
+        while let Some(meta) = video_pool.take_next(&mut last_pixels) {
+            if last_pts.is_some_and(|last| meta.pts_us <= last) {
+                return Err(format!("frame at {} after {last_pts:?}", meta.pts_us));
+            }
+            last_pts = Some(meta.pts_us);
+            frames += 1;
         }
         loop {
             let n = audio_ring.read_stereo_i16(&mut pcm_tmp);
             if n == 0 {
                 break;
             }
+            heard += n as u64;
             if pcm_out.len() < 48_000 * 2 {
                 pcm_out.extend_from_slice(&pcm_tmp[..n * 2]);
             }
         }
+        client
+            .push_data(wrote as u32, false)
+            .map_err(|e| format!("push_data failed: {e:?}"))?;
         let st = client
             .poll_status()
             .map_err(|e| format!("poll_status failed: {e:?}"))?
             .status;
-        if st.eos {
-            // Drain any final video/audio output.
-            let _ = video_pool.read_latest(last_seq, &mut last_pixels);
-            loop {
-                let n = audio_ring.read_stereo_i16(&mut pcm_tmp);
-                if n == 0 {
-                    break;
-                }
-                if pcm_out.len() < 48_000 * 2 {
-                    pcm_out.extend_from_slice(&pcm_tmp[..n * 2]);
-                }
-            }
+        // Nothing decoded may be missing here.
+        if st.eos && st.video_frames_decoded == frames && st.audio_frames_decoded == heard {
             let _ = client.close();
-            return Ok((
-                st.video_frames_decoded,
-                st.audio_frames_decoded,
-                last_pixels,
-                pcm_out,
-            ));
+            return Ok((frames, heard, last_pixels, pcm_out));
+        }
+        if !st.eos {
+            let _ = wait_notification(wake.slot(), WaitMode::TimeoutNs(20_000_000));
         }
     }
     let _ = client.close();
@@ -157,7 +156,7 @@ fn spawn_decoder(
         args: [0; 8],
         options: b"name=media-decoder",
     };
-    let child = ChildProc::spawn(&spec)?;
+    let child = ChildProc::spawn(&spec).ok()?;
     Some((child, ep))
 }
 
@@ -165,7 +164,6 @@ fn main() {
     #[cfg(not(target_os = "silica"))]
     {
         eprintln!("media-check runs inside Silica QEMU");
-        return;
     }
 
     #[cfg(target_os = "silica")]
@@ -215,14 +213,6 @@ fn main() {
         let audio_mem = OwnedMem::new(18).expect("audio ring 256 KiB frame"); // 256 KiB
         let wake = OwnedObject::new(ObjectType::Notification, 0).expect("wake note");
 
-        let bs_ring = unsafe {
-            BitstreamRing::init(bitstream_mem.as_mut_ptr(), bitstream_mem.len()).unwrap()
-        };
-        let vp_bgra = unsafe {
-            VideoPool::init(video_mem.as_mut_ptr(), video_mem.len(), PixelFmt::Bgra8888).unwrap()
-        };
-        let ar_ring = unsafe { AudioRing::init(audio_mem.as_mut_ptr(), audio_mem.len()).unwrap() };
-
         let (child, ep) =
             spawn_decoder(&decoder_elf, 1, &exit_ep, &fault_ep).expect("spawn media-decoder");
         let mut client =
@@ -233,11 +223,8 @@ fn main() {
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
             &bitstream_mem,
-            &bs_ring,
             &video_mem,
-            &vp_bgra,
             &audio_mem,
-            &ar_ring,
             &wake,
             &av1_webm,
             PixelFormat::Bgra8888,
@@ -250,18 +237,12 @@ fn main() {
         println!("media-check: AV1+Opus WebM PASS (video={vf} frames, audio={af} frames)");
 
         // 2. Real VP9 + Opus WebM stream (NV12 output check too!)
-        let vp_nv12 = unsafe {
-            VideoPool::init(video_mem.as_mut_ptr(), video_mem.len(), PixelFmt::Nv12).unwrap()
-        };
         let vp9_webm = load("test_vp9_opus.webm").expect("read test_vp9_opus.webm");
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
             &bitstream_mem,
-            &bs_ring,
             &video_mem,
-            &vp_nv12,
             &audio_mem,
-            &ar_ring,
             &wake,
             &vp9_webm,
             PixelFormat::Nv12,
@@ -273,18 +254,12 @@ fn main() {
         println!("media-check: VP9+Opus WebM (NV12) PASS (video={vf} frames, audio={af} frames)");
 
         // 3. Real H.264 + AAC MP4 stream
-        let vp_bgra = unsafe {
-            VideoPool::init(video_mem.as_mut_ptr(), video_mem.len(), PixelFmt::Bgra8888).unwrap()
-        };
         let h264_mp4 = load("test_h264_aac.mp4").expect("read test_h264_aac.mp4");
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
             &bitstream_mem,
-            &bs_ring,
             &video_mem,
-            &vp_bgra,
             &audio_mem,
-            &ar_ring,
             &wake,
             &h264_mp4,
             PixelFormat::Bgra8888,
@@ -300,11 +275,8 @@ fn main() {
         let (_vf, af, _pixels, pcm) = decode_stream_over_ipc(
             &mut client,
             &bitstream_mem,
-            &bs_ring,
             &video_mem,
-            &vp_bgra,
             &audio_mem,
-            &ar_ring,
             &wake,
             &ogg_vorbis,
             PixelFormat::Bgra8888,
@@ -333,11 +305,8 @@ fn main() {
         let (vf, af, _, _) = decode_stream_over_ipc(
             &mut client,
             &bitstream_mem,
-            &bs_ring,
             &video_mem,
-            &vp_bgra,
             &audio_mem,
-            &ar_ring,
             &wake,
             &hostile,
             PixelFormat::Bgra8888,
@@ -403,11 +372,8 @@ fn main() {
             let (vf, _, _, _) = decode_stream_over_ipc(
                 &mut cc,
                 &bitstream_mem,
-                &bs_ring,
                 &video_mem,
-                &vp_bgra,
                 &audio_mem,
-                &ar_ring,
                 &wake,
                 &av1_webm,
                 PixelFormat::Bgra8888,

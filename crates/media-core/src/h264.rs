@@ -6,7 +6,7 @@
 
 use media_ring::{MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH};
 use openh264::OpenH264API;
-use openh264::decoder::{DecodedYUV, Decoder};
+use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, UsageType};
 use openh264::formats::{YUVSlices, YUVSource};
 use std::cmp::Reverse;
@@ -34,9 +34,20 @@ pub struct H264Decoder {
     pts_queue: BinaryHeap<Reverse<u64>>,
 }
 
+/// A decoder that gives a frame out when it is its turn. The default asks for
+/// one after every packet, which takes frames out of the order B frames are
+/// decoded in: most of the stream is then lost.
+fn new_decoder() -> Result<Decoder, &'static str> {
+    Decoder::with_api_config(
+        OpenH264API::from_source(),
+        DecoderConfig::new().flush_after_decode(Flush::NoFlush),
+    )
+    .map_err(|_| "openh264 init failed")
+}
+
 impl H264Decoder {
     pub fn new(avcc_extra: Option<&[u8]>) -> Result<Self, &'static str> {
-        let decoder = Decoder::new().map_err(|_| "openh264 init failed")?;
+        let decoder = new_decoder()?;
         let (nal_length_size, extradata_annexb) = match avcc_extra {
             Some(extra) if extra.len() >= 7 && extra[0] == 1 => parse_avcc(extra),
             _ => (0, Vec::new()),
@@ -51,7 +62,7 @@ impl H264Decoder {
     }
 
     pub fn reset(&mut self) {
-        if let Ok(d) = Decoder::new() {
+        if let Ok(d) = new_decoder() {
             self.decoder = d;
             self.sent_extradata = false;
             self.pts_queue.clear();
