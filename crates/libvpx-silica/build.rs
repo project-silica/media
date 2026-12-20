@@ -33,7 +33,7 @@ fn locate_libvpx_src() -> PathBuf {
     submodule
 }
 
-fn locate_silica_sysroot(arch: &str) -> PathBuf {
+fn locate_silica_sysroot(target: &str) -> PathBuf {
     if let Ok(p) = env::var("SILICA_SYSROOT") {
         let dir = PathBuf::from(p);
         assert!(
@@ -44,7 +44,7 @@ fn locate_silica_sysroot(arch: &str) -> PathBuf {
         return dir;
     }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let default = manifest_dir.join(format!("../../../target/sysroot-{arch}-unknown-silica"));
+    let default = manifest_dir.join(format!("../../../target/sysroot-{target}"));
     assert!(
         default.join("include").is_dir(),
         "Silica sysroot missing at {}; build mlibc sysroot or set SILICA_SYSROOT",
@@ -140,12 +140,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SILICA_LIBVPX_SRC");
     println!("cargo:rerun-if-env-changed=SILICA_SYSROOT");
     println!("cargo:rerun-if-env-changed=SILICA_CC");
-    println!("cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_silica");
+    println!("cargo:rerun-if-env-changed=CFLAGS_amd64_projectsilica_silica");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let is_silica = target.contains("silica");
+    let is_silica = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("silica");
 
     let src_dir = locate_libvpx_src();
     let build_dir = out_dir.join("libvpx-build");
@@ -170,22 +170,17 @@ fn main() {
         cfg.arg("--size-limit=3840x2160");
 
         if is_silica {
-            let sysroot = locate_silica_sysroot(&arch);
+            let sysroot = locate_silica_sysroot(&target);
             let cc = locate_silica_tool("SILICA_CC", "clang");
             let cxx = locate_silica_tool("SILICA_CXX", "clang++");
             let ar = locate_silica_tool("SILICA_AR", "llvm-ar");
-            let vpx_target = match arch.as_str() {
-                "x86_64" => "x86_64-silica-gcc",
-                "aarch64" => "arm64-silica-gcc",
+            let vpx_target = match target.as_str() {
+                "amd64-projectsilica-silica" => "x86_64-silica-gcc",
+                "aarch64-projectsilica-silica" => "arm64-silica-gcc",
                 other => panic!("unsupported Silica arch for libvpx: {other}"),
             };
-            let march = if arch == "x86_64" {
-                "-march=x86-64-v3"
-            } else {
-                ""
-            };
             let flags = format!(
-                "--target={arch}-unknown-silica --sysroot={} {march} -O2 -fPIC",
+                "--target={target} --sysroot={} -O2 -fPIC",
                 sysroot.display()
             );
             cfg.env("CC", &cc)

@@ -311,6 +311,6 @@ fn main() {
     #[cfg(not(target_os = "silica"))]
     {
         let _ = MediaServer::new();
-        eprintln!("media-decoder is built for x86_64-unknown-silica");
+        eprintln!("media-decoder is built for amd64-projectsilica-silica");
     }
 }
