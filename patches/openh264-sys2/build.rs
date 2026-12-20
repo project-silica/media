@@ -46,16 +46,11 @@ mod source_build {
     }
     #[derive(Debug, Copy, Clone)]
     enum TargetArch {
-        X86,
-        X86_64,
-        Arm,
+        Amd64,
         Aarch64,
-        Mips,
-        Powerpc,
         Powerpc64,
         Riscv64,
         S390x,
-        Wasm32,
     }
     #[derive(Debug, Copy, Clone)]
     enum TargetEnv {
@@ -103,16 +98,11 @@ mod source_build {
                 _ => panic!("Unknown target family: {family}"),
             };
             let arch = match arch.as_str() {
-                "x86" => TargetArch::X86,
-                "x86_64" => TargetArch::X86_64,
-                "arm" => TargetArch::Arm,
+                "x86_64" => TargetArch::Amd64,
                 "aarch64" => TargetArch::Aarch64,
-                "mips" => TargetArch::Mips,
-                "powerpc" => TargetArch::Powerpc,
                 "powerpc64" => TargetArch::Powerpc64,
                 "riscv64" => TargetArch::Riscv64,
                 "s390x" => TargetArch::S390x,
-                "wasm32" => TargetArch::Wasm32,
                 _ => panic!("Unknown target arch: {arch}"),
             };
             let env = match env.as_str() {
@@ -152,58 +142,20 @@ mod source_build {
             use TargetFamily::*;
             use TargetOs::*;
 
-            match target.arch {
-                X86_64 | X86 => {}
-                _ => return None,
+            if !matches!(target.arch, Amd64) {
+                return None;
             }
-
-            // this function basically repeats what is done across several included makefiles in the `build` directory of the upstream
-
-            let asm_extension = match target.arch {
-                X86_64 | X86 => ".asm",
+            // These names are the codec's assembly directory and build flag.
+            let asm_extension = ".asm";
+            let asm_dir = "x86";
+            let asm_exclude = "asm_inc.asm";
+            let cpp_define = "X86_ASM";
+            let asm_platform_define = match target.family {
+                Unix | TargetFamily::Silica => "UNIX64",
+                TargetFamily::Windows => "WIN64",
                 _ => return None,
             };
-
-            let asm_dir = match target.arch {
-                X86_64 | X86 => "x86",
-                _ => return None,
-            };
-
-            let asm_exclude = match target.arch {
-                X86_64 | X86 => "asm_inc.asm",
-                _ => return None,
-            };
-
-            // CPP defines to inform which assembly symbols to use.
-            let cpp_define = match target.arch {
-                X86_64 | X86 => "X86_ASM",
-                _ => return None,
-            };
-
-            // A special define needed for some platforms.
-            let asm_platform_define = match target.arch {
-                X86_64 => match target.family {
-                    Unix | TargetFamily::Silica => "UNIX64",
-                    TargetFamily::Windows => "WIN64",
-                    _ => return None,
-                },
-                X86 => "X86_32",
-                _ => return None,
-            };
-
-            // Prefix symbols exported from assembly with an underscore on x86/x86_64 macOS and x86 Windows.
-            let prefix_underscores = matches!(
-                target,
-                Target {
-                    os: Macos,
-                    arch: X86_64 | X86,
-                    ..
-                } | Target {
-                    os: TargetOs::Windows,
-                    arch: X86,
-                    ..
-                }
-            );
+            let prefix_underscores = matches!(target.os, Macos);
 
             Some(Self {
                 asm_extension: asm_extension.to_string(),
@@ -236,15 +188,13 @@ mod source_build {
             nasm_build = nasm_build.define("PREFIX", None);
         }
 
-        // Run `nasm` and store result.
-        // TODO: is it a good idea to "silently" disable assembly if this fails?
-        let Ok(object_files) = nasm_build
+        if matches!(target.os, TargetOs::Silica) {
+            nasm_build.flag("-felf64");
+        }
+        let object_files = nasm_build
             .files(glob_import(root, &config.asm_extension, &config.asm_exclude))
             .compile_objects()
-        else {
-            println!("Failed to compile NASM files, not using any assembly.");
-            return;
-        };
+            .expect("assemble OpenH264 SIMD objects");
 
         // This here only _EXTENDS_ the build command we got passed, it doesn't
         // _RUN_ any build command on its own (we still invoked `nasm` above
@@ -287,15 +237,6 @@ mod source_build {
         // TODO: generalize try_compile_nasm and invoke armasm64.exe.
         if !matches!(target.os, TargetOs::Windows) {
             match target.arch {
-                TargetArch::Arm => {
-                    cc_build.define("HAVE_NEON", None);
-                    cc_build.include("upstream/codec/common/arm");
-                    cc_build.files(glob_import(
-                        Path::new(root).join(suffix).join("arm"),
-                        ".S",
-                        "arm_arch_common_macro.S",
-                    ));
-                }
                 TargetArch::Aarch64 => {
                     cc_build.define("HAVE_NEON_AARCH64", None);
                     cc_build.include("upstream/codec/common/arm64");
@@ -313,16 +254,13 @@ mod source_build {
             cc_build.include(include);
         }
 
-        cc_build.compile(format!("openh264_{name}").as_str());
-
-        println!("cargo:rustc-link-lib=static=openh264_{name}");
         if is_silica {
             println!("cargo:rerun-if-env-changed=SILICA_SYSROOT");
             let sysroot = std::env::var("SILICA_SYSROOT")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| {
                     std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
-                        .join("../../../target/sysroot-x86_64-unknown-silica")
+                        .join(format!("../../../target/sysroot-{}", std::env::var("TARGET").unwrap()))
                 });
             assert!(
                 sysroot.join("lib").is_dir(),
@@ -335,6 +273,8 @@ mod source_build {
             println!("cargo:rustc-link-lib=static=c++abi");
             println!("cargo:rustc-link-lib=static=unwind");
         }
+        cc_build.compile(format!("openh264_{name}").as_str());
+        println!("cargo:rustc-link-lib=static=openh264_{name}");
     }
 
     pub fn compile() {
