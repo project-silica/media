@@ -1,6 +1,3 @@
-//! A session driven as a player drives it: input on demand, output taken at
-//! the client's pace.
-
 use media_core::session::Session;
 use media_ring::{AudioRing, BitstreamRing, PixelFmt, VideoPool};
 use std::process::Command;
@@ -21,7 +18,6 @@ fn generate(name: &str, args: &[&str]) -> Vec<u8> {
     bytes
 }
 
-/// Memory both ends of a ring use, aligned as a page would be.
 struct Lent(Vec<u64>);
 
 impl Lent {
@@ -39,7 +35,6 @@ impl Lent {
 struct Client {
     input: Vec<u8>,
     at: usize,
-    /// How often the input was entered elsewhere.
     restarts: usize,
     session: Session,
     ring: BitstreamRing,
@@ -52,7 +47,6 @@ struct Client {
 #[derive(Default)]
 struct Heard {
     frames: Vec<u64>,
-    /// Time and length in frames of each piece of audio.
     audio: Vec<(i64, usize)>,
     loudest: i16,
 }
@@ -61,7 +55,6 @@ impl Client {
     fn new(input: Vec<u8>) -> Self {
         let memory = [Lent::new(1 << 17), Lent::new(1 << 22), Lent::new(1 << 16)];
         let [r, v, a] = &memory;
-        // SAFETY: the memory is this client's, which outlives the session.
         let (ring, theirs) = unsafe {
             let ring = BitstreamRing::init(r.at(), r.len()).unwrap();
             (ring, BitstreamRing::attach(r.at(), r.len()).unwrap())
@@ -114,7 +107,6 @@ impl Client {
         self.session.client_moved(false);
     }
 
-    /// Take everything there is until `enough`, or the end.
     fn run(&mut self, enough: impl Fn(&Heard) -> bool) -> Heard {
         let mut heard = Heard::default();
         let mut pixels = Vec::new();
@@ -207,7 +199,6 @@ fn every_frame_and_sample_comes_once_and_in_order() {
 
 #[test]
 fn an_index_at_the_end_of_a_large_file_is_reached() {
-    // Noise does not compress: about 12 MB, three times the window.
     let noise = "testsrc2=size=320x240:rate=30:duration=6,noise=alls=90:allf=t";
     let mp4 = generate(
         "tail.mp4",
@@ -264,8 +255,6 @@ fn a_seek_shows_the_frame_at_its_target() {
     ] {
         let mut client = Client::new(clip(name, "8", more));
         client.run(|h| h.frames.len() > 10);
-        // Forward, back, to the start, near the end; some while the last is
-        // still under way.
         for (target, wait) in [
             (5_000_000, true),
             (1_000_000, false),
@@ -295,13 +284,11 @@ fn a_seek_shows_the_frame_at_its_target() {
                 "{name}: audio {audio} for {target}"
             );
         }
-        // A file in fragments need not say how long it is.
         let length = client.session.progress().info.duration_us;
         assert!(
             length == 0 && more.contains(&"-movflags") || length.abs_diff(8_000_000) < 30_000,
             "{name}: {length}"
         );
-        // And on to the end, again after it.
         let rest = client.run(|_| false);
         assert!(rest.frames.len() < 10, "{:?}", rest.frames);
         client.session.seek(0);
@@ -323,7 +310,6 @@ fn what_is_no_media_ends_at_once() {
 #[test]
 fn a_session_ends_while_it_waits() {
     let mp4 = clip("drop.mp4", "2", H264);
-    // For input, and for room.
     let half = mp4[..mp4.len() / 2].to_vec();
     let mut client = Client::new(half);
     client.ring.set_input_len(Some(mp4.len() as u64));

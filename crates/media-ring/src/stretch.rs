@@ -1,31 +1,18 @@
-//! Speech and music at another speed but the same pitch (WSOLA): pieces of the
-//! input are put after each other closer together or further apart, each moved
-//! to where it continues the one before best, and faded into it.
-
 use crate::OUTPUT_SAMPLE_RATE_HZ;
 
 const PER_MS: usize = OUTPUT_SAMPLE_RATE_HZ as usize / 1000;
-/// Length of a piece, in frames.
 const PIECE: usize = 40 * PER_MS;
-/// How much of it is faded into the next.
 const FADE: usize = 8 * PER_MS;
-/// How far a piece may be moved.
 const SEARCH: usize = 14 * PER_MS;
 
-/// Stretches 48 kHz stereo `i16` audio.
 #[derive(Clone, Debug, Default)]
 pub struct TimeStretch {
-    /// Input not used yet, interleaved.
     input: Vec<i16>,
-    /// The end of the last piece, to fade into the next; empty at the start.
     tail: Vec<i16>,
-    /// Where after the input's start the next piece is looked for: beyond its
-    /// end if pieces are further apart than they are long.
     next: f64,
 }
 
 impl TimeStretch {
-    /// Frames put in that have not come out yet.
     pub fn held_frames(&self) -> usize {
         self.input.len() / 2
     }
@@ -34,8 +21,6 @@ impl TimeStretch {
         *self = Self::default();
     }
 
-    /// Put `input` in and append what comes out at `rate` times the speed to
-    /// `out`. At rate 1 the input comes out as it is.
     pub fn process(&mut self, input: &[i16], rate: f64, out: &mut Vec<i16>) {
         if rate == 1.0 {
             self.input.extend_from_slice(input);
@@ -60,14 +45,11 @@ impl TimeStretch {
         self.next -= used as f64;
     }
 
-    /// Where after `used` the input looks most like the tail.
     fn best_offset(&self, used: usize) -> usize {
         if self.tail.is_empty() {
             return 0;
         }
         let mono = |s: &[i16], at: usize| f32::from(s[at * 2]) + f32::from(s[at * 2 + 1]);
-        // Every fourth frame is enough to find the wave, the frames around the
-        // best are then compared one by one.
         let likeness = |offset: usize, stride: usize| {
             let (mut product, mut energy) = (0f32, 1f32);
             for i in (0..FADE).step_by(stride) {
@@ -91,7 +73,6 @@ impl TimeStretch {
         best(&mut (near.saturating_sub(3)..=(near + 3).min(SEARCH)), 1)
     }
 
-    /// Fade the tail into the input at frame `at`.
     fn fade_into(&mut self, at: usize) {
         let frames = self.tail.len().min(self.input.len() - at * 2) / 2;
         for i in 0..frames * 2 {
@@ -125,8 +106,6 @@ mod tests {
             let frames = out.len() / 2;
             let due = (96_000 - stretch.held_frames()) as f64 / rate;
             assert!((frames as f64 - due).abs() < 2_500.0, "{rate}: {frames}");
-            // As many waves in a second as before, and no jump between two
-            // samples that the tone does not have.
             let left: Vec<i16> = out.iter().step_by(2).copied().collect();
             let waves = left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
             let heard = waves as f64 * 48_000.0 / frames as f64;

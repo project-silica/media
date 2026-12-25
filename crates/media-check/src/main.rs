@@ -1,11 +1,3 @@
-//! In-OS Silica QEMU end-to-end verification harness for `media-decoder` (`silica.media.Session`).
-//!
-//! Spawns `media-decoder` directly from `/ro/media-decoder.elf` using `ChildProc::spawn`
-//! with **only** the `silica.media.Session` endpoint grant (zero FS, zero Net, zero UI,
-//! zero Audio), decodes real AV1/VP9/H.264/Opus/AAC/Vorbis streams over caller-lent
-//! shared-memory frames, tests hostile/truncated bitstreams, and tests kernel fault-message
-//! isolation + O(1) Untyped reclamation + respawn.
-
 #![allow(unexpected_cfgs)]
 #[cfg(target_os = "silica")]
 use media_core::av1::decode_avif;
@@ -41,7 +33,6 @@ fn decode_stream_over_ipc(
         PixelFormat::Nv12 => PixelFmt::Nv12,
         _ => PixelFmt::Bgra8888,
     };
-    // SAFETY: the memory is this process's, and no decoder has it yet.
     let (bitstream_ring, video_pool, audio_ring) = unsafe {
         (
             BitstreamRing::init(bitstream_mem.as_mut_ptr(), bitstream_mem.len()),
@@ -117,7 +108,6 @@ fn decode_stream_over_ipc(
             .poll_status()
             .map_err(|e| format!("poll_status failed: {e:?}"))?
             .status;
-        // Nothing decoded may be missing here.
         if st.eos && st.video_frames_decoded == frames && st.audio_frames_decoded == heard {
             let _ = client.close();
             return Ok((frames, heard, last_pixels, pcm_out));
@@ -138,17 +128,16 @@ fn spawn_decoder(
     fault_ep: &OwnedObject,
 ) -> Option<(ChildProc, OwnedObject)> {
     let ep = OwnedObject::new(ObjectType::Endpoint, 0)?;
-    // Zero ambient authority: ONLY the media session endpoint at FIRST_GRANT + 0.
     let grants = [NativeGrant::lend(
         ep.slot(),
         rights::READ | rights::WRITE | rights::GRANT,
     )];
     let spec = ChildSpec {
         image,
-        mem_bits: 26,    // 64 MiB bounded Untyped sandbox
-        aspace_bits: 19, // 512 KiB page tables
-        space_bits: 10,  // 1024 CapSpace slots
-        stack_bits: 20,  // 1 MiB stack for C/C++ codecs
+        mem_bits: 26,
+        aspace_bits: 19,
+        space_bits: 10,
+        stack_bits: 20,
         id,
         exit_ep: exit_ep.slot(),
         fault_ep: fault_ep.slot(),
@@ -170,7 +159,6 @@ fn main() {
     {
         let mut pack: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         if fs::metadata("/ro/media-decoder.elf").is_err() {
-            // Read length-prefixed asset pack (`SMPC` magic) from read-only Frame at FIRST_GRANT + 0.
             let pack_cap =
                 CapHandle::derive(grant_slot(0), rights::READ, 0).expect("derive media-pack frame");
             let mem = PeerMem::map(pack_cap, false).expect("map media-pack frame");
@@ -207,10 +195,9 @@ fn main() {
         let exit_ep = OwnedObject::new(ObjectType::Endpoint, 0).expect("exit ep");
         let fault_ep = OwnedObject::new(ObjectType::Endpoint, 0).expect("fault ep");
 
-        // Allocate caller-paid shared-memory rings (Move #3: holder pays).
-        let bitstream_mem = OwnedMem::new(19).expect("bitstream 512 KiB frame"); // 512 KiB
-        let video_mem = OwnedMem::new(22).expect("video pool 4 MiB frame"); // 4 MiB (3x >1MiB slots)
-        let audio_mem = OwnedMem::new(18).expect("audio ring 256 KiB frame"); // 256 KiB
+        let bitstream_mem = OwnedMem::new(19).expect("bitstream 512 KiB frame");
+        let video_mem = OwnedMem::new(22).expect("video pool 4 MiB frame");
+        let audio_mem = OwnedMem::new(18).expect("audio ring 256 KiB frame");
         let wake = OwnedObject::new(ObjectType::Notification, 0).expect("wake note");
 
         let (child, ep) =
@@ -218,7 +205,6 @@ fn main() {
         let mut client =
             session::Client::<NativeChannel, CapHandle>::from(NativeChannel::new(ep.slot()));
 
-        // 1. Real AV1 + Opus WebM stream
         let av1_webm = load("test_av1_opus.webm").expect("read test_av1_opus.webm");
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
@@ -236,7 +222,6 @@ fn main() {
         assert!(pcm.iter().any(|&s| s != 0), "Opus PCM all silent");
         println!("media-check: AV1+Opus WebM PASS (video={vf} frames, audio={af} frames)");
 
-        // 2. Real VP9 + Opus WebM stream (NV12 output check too!)
         let vp9_webm = load("test_vp9_opus.webm").expect("read test_vp9_opus.webm");
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
@@ -253,7 +238,6 @@ fn main() {
         );
         println!("media-check: VP9+Opus WebM (NV12) PASS (video={vf} frames, audio={af} frames)");
 
-        // 3. Real H.264 + AAC MP4 stream
         let h264_mp4 = load("test_h264_aac.mp4").expect("read test_h264_aac.mp4");
         let (vf, af, pixels, pcm) = decode_stream_over_ipc(
             &mut client,
@@ -270,7 +254,6 @@ fn main() {
         );
         println!("media-check: H.264+AAC MP4 PASS (video={vf} frames, audio={af} frames)");
 
-        // 4. Real Ogg Vorbis audio stream
         let ogg_vorbis = load("test_vorbis.ogg").expect("read test_vorbis.ogg");
         let (_vf, af, _pixels, pcm) = decode_stream_over_ipc(
             &mut client,
@@ -285,7 +268,6 @@ fn main() {
         assert!(af >= 480 && pcm.iter().any(|&s| s != 0));
         println!("media-check: Ogg Vorbis PASS (audio={af} frames)");
 
-        // 5. Real AVIF still image decode (rav1d; run with 1 MiB stack for rav1d tile scratch)
         let avif_bytes = load("test.avif").expect("read test.avif");
         let img = std::thread::Builder::new()
             .stack_size(1024 * 1024)
@@ -300,7 +282,6 @@ fn main() {
             img.width, img.height
         );
 
-        // 6. Hostile / malformed bitstream test (must NOT crash decoder!)
         let hostile = vec![0xFFu8; 4096];
         let (vf, af, _, _) = decode_stream_over_ipc(
             &mut client,
@@ -316,7 +297,6 @@ fn main() {
         assert_eq!(af, 0);
         println!("media-check: hostile bitstream safely rejected PASS");
 
-        // 7. Fault-isolation & O(1) Untyped reclamation test (Move #5 fault-hook binary if present).
         drop(client);
         assert!(child.destroy(), "destroy primary decoder");
         if let Some(fault_elf) = load("media-decoder-fault.elf") {
@@ -341,7 +321,6 @@ fn main() {
                 wake_cap,
             )
             .unwrap();
-            // Trigger harness-only fault hook in a separate thread so we receive the kernel fault message!
             let ep_slot = fault_srv_ep.slot();
             let t = std::thread::spawn(move || {
                 let mut c = session::Client::<NativeChannel, CapHandle>::from(
@@ -363,7 +342,6 @@ fn main() {
             let _ = t.join();
             println!("media-check: fault isolation + O(1) Untyped reclaim PASS");
 
-            // Respawn clean decoder after fault and verify fresh decode succeeds!
             let (clean_child, clean_ep) =
                 spawn_decoder(&decoder_elf, 3, &exit_ep, &fault_ep).expect("respawn clean decoder");
             let mut cc = session::Client::<NativeChannel, CapHandle>::from(NativeChannel::new(

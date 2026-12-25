@@ -67,9 +67,6 @@ fn locate_silica_tool(env_key: &str, name: &str) -> String {
     name.to_string()
 }
 
-/// Stage an out-of-tree source view of `third_party/libvpx` with native
-/// `x86_64-silica-gcc` and `arm64-silica-gcc` platform recognition added to
-/// `configure` and `build/make/configure.sh` (keeping upstream submodule clean).
 fn stage_libvpx_src(src_dir: &Path, staged: &Path) {
     if staged.exists() {
         let _ = fs::remove_dir_all(staged);
@@ -112,7 +109,6 @@ fn stage_libvpx_src(src_dir: &Path, staged: &Path) {
                         let m_dst = dst.join("make").join(&m_name);
                         if m_name == "configure.sh" {
                             let mut text = fs::read_to_string(m_entry.path()).unwrap();
-                            // Register `silica` alongside ELF64/pthreads targets for NASM/YASM and C flags.
                             text = text.replace(
                                 "linux*|solaris*|android*)",
                                 "linux*|solaris*|android*|silica*)",
@@ -165,8 +161,6 @@ fn main() {
 
         let mut cfg = Command::new(staged_src.join("configure"));
         cfg.current_dir(&build_dir);
-        // The largest video that is decoded (`media_ring::MAX_VIDEO_WIDTH` and
-        // `MAX_VIDEO_HEIGHT`).
         cfg.arg("--size-limit=3840x2160");
 
         if is_silica {

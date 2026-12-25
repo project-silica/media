@@ -1,12 +1,3 @@
-//! Multi-container streaming demuxer + unified AV1/VP8/VP9/H.264 + Opus/AAC/Vorbis/MP3/FLAC/PCM
-//! decoder & real-time WebRTC encoder pipeline.
-//!
-//! Strictly bounded against hostile inputs:
-//! - Hard resolution ceiling: `3840x2160` (`MAX_VIDEO_WIDTH` x `MAX_VIDEO_HEIGHT`).
-//! - Hard packet ceiling: `8 MiB` (`MAX_PACKET_BYTES`).
-//! - Bounded streaming sliding window (`STREAM_WINDOW_BYTES = 4 MiB`) supporting
-//!   arbitrarily large streams (> 32 MiB, > 1 GiB) with zero whole-file truncation.
-
 pub mod av1;
 pub mod h264;
 pub mod session;
@@ -41,21 +32,11 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Duration, Time, TimeBase};
 use symphonia_opus::OpusDecoder;
 
-/// Maximum compressed packet size accepted by the pipeline (8 MiB).
 pub const MAX_PACKET_BYTES: usize = 8 * 1024 * 1024;
-/// How far the time of an audio packet may be from the end of the one before
-/// without there being a gap.
 const AUDIO_JITTER_US: u64 = 40_000;
-/// Damaged packets an input may have before it is given up.
 const MAX_ERRORS: u32 = 10_000;
-/// Packets in a row from which no sound and no packet for the video decoder
-/// came, after which no more are read. A file of a few kilobytes can claim
-/// billions of them.
 const MAX_IDLE_PACKETS: u32 = 100_000;
-/// Packets in a row without a picture after which a video track is given up.
-/// Codecs hold back a few dozen at most.
 const MAX_BLIND_PACKETS: u32 = 2_000;
-/// Maximum single in-memory `open_bytes` input size (32 MiB; streaming via `open_streaming` is unbounded).
 pub const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +88,6 @@ impl Default for DiscoveredStream {
     }
 }
 
-/// One decoded output item yielded by [`MediaPipeline::step`].
 #[derive(Clone, Debug)]
 pub enum DecodedOutput {
     Video {
@@ -120,26 +100,21 @@ pub enum DecodedOutput {
     },
     Audio {
         pts_us: u64,
-        /// Interleaved 48 kHz stereo S16LE samples.
         pcm_stereo_i16: Vec<i16>,
     },
     NeedMoreData,
     EndOfStream,
 }
 
-/// What [`MediaPipeline::read`] found next in the input.
 pub enum Read {
-    /// A packet of the video track.
     Video {
         pts_us: u64,
         data: Box<[u8]>,
     },
-    /// Interleaved 48 kHz stereo S16LE samples.
     Audio {
         pts_us: u64,
         pcm_stereo_i16: Vec<i16>,
     },
-    /// Reading was told to stop ([`StreamPipe::interrupt`]).
     Stopped,
     End,
 }
@@ -150,7 +125,6 @@ enum VideoEngine {
     H264(H264Decoder),
 }
 
-/// One decoded picture.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub pts_us: u64,
@@ -161,20 +135,14 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
-/// The decoder of a stream's video track: packets in, frames out in the order
-/// they are shown. It may be taken out of its [`MediaPipeline`] and run on a
-/// thread of its own.
 pub struct VideoTrack {
-    /// None for a still picture, which is decoded already.
     engine: Option<VideoEngine>,
     pixel_format: PixelFmt,
     max_width: u32,
     max_height: u32,
-    /// Width and height of the frame decoded last.
     size: (u32, u32),
     last_pts_us: u64,
     errors: u32,
-    /// Packets in a row that gave no picture.
     blind: u32,
     frames: VecDeque<Frame>,
 }
@@ -194,7 +162,6 @@ impl VideoTrack {
         }
     }
 
-    /// The next decoded frame.
     pub fn take(&mut self) -> Option<Frame> {
         self.frames.pop_front()
     }
@@ -203,19 +170,16 @@ impl VideoTrack {
         self.errors
     }
 
-    /// No picture comes of this track.
     pub fn is_hopeless(&self) -> bool {
         self.blind > MAX_BLIND_PACKETS
     }
 
-    /// Change what later frames are decoded to.
     pub fn reconfigure(&mut self, pixel_format: PixelFmt, max_width: u32, max_height: u32) {
         self.pixel_format = pixel_format;
         self.max_width = max_width.clamp(16, MAX_VIDEO_WIDTH);
         self.max_height = max_height.clamp(16, MAX_VIDEO_HEIGHT);
     }
 
-    /// Forget what was decoded so far: the next packet is a key frame's.
     pub fn flush(&mut self) {
         self.frames.clear();
         self.blind = 0;
@@ -229,7 +193,6 @@ impl VideoTrack {
         }
     }
 
-    /// Decode one packet of the track into [`Self::take`]'s queue.
     pub fn decode(&mut self, pkt: &[u8], pts_us: u64) {
         let Some(mut engine) = self.engine.take() else {
             return;
@@ -320,7 +283,6 @@ impl VideoTrack {
         self.engine = Some(engine);
     }
 
-    /// After the last packet: the frames the codec still holds.
     pub fn drain(&mut self) {
         let Some(mut engine) = self.engine.take() else {
             return;
@@ -490,11 +452,9 @@ enum DemuxerState {
         units: Vec<Vec<u8>>,
         idx: usize,
     },
-    /// Nothing is left to read: the track has its one frame.
     Still,
 }
 
-/// Complete bounded media demuxer & multi-codec decoder pipeline.
 pub struct MediaPipeline {
     pixel_format: PixelFmt,
     max_width: u32,
@@ -502,11 +462,8 @@ pub struct MediaPipeline {
     info: DiscoveredStream,
     video: Option<VideoTrack>,
     demux: Option<DemuxerState>,
-    /// Where the input comes from, if it can be told to stop.
     pipe: Option<Arc<StreamPipe>>,
-    /// The video track was drained after its last packet.
     drained: bool,
-    /// Packets in a row that were of no use.
     idle: u32,
     without_video: bool,
     errors: u32,
@@ -552,20 +509,14 @@ impl MediaPipeline {
         self.errors + self.video.as_ref().map_or(0, VideoTrack::errors)
     }
 
-    /// Take the video track's decoder out, to be given the packets
-    /// [`Self::read`] yields.
     pub fn take_video(&mut self) -> Option<VideoTrack> {
         self.video.take()
     }
 
-    /// Yield no more packets of the video track until the next seek.
     pub fn give_up_video(&mut self) {
         self.without_video = true;
     }
 
-    /// Open a live streaming `StreamPipe` with zero whole-file size cap and zero
-    /// 256 KiB truncation: sniffs the initial header prefix and streams MP4/WebM/MKV/Ogg/FLAC/MP3
-    /// directly through Symphonia's `MediaSource` (or decodes small still/IVF/Annex-B streams).
     pub fn open_streaming(
         &mut self,
         pipe: Arc<StreamPipe>,
@@ -575,8 +526,6 @@ impl MediaPipeline {
         if prefix.is_empty() {
             return Err("empty stream");
         }
-        // Still AVIF, IVF, and raw Annex-B are read cleanly when small/EOS; animated AVIF (`avis`)
-        // and all standard containers stream directly via `RingMediaSource`!
         let is_still_avif = looks_like_avif(&prefix) && !is_animated_avif(&prefix);
         if is_still_avif
             || (prefix.len() >= 32 && &prefix[0..4] == b"DKIF")
@@ -604,7 +553,6 @@ impl MediaPipeline {
         self.open_symphonia_source(Box::new(RingMediaSource::new(pipe)))
     }
 
-    /// Initialize demuxers and codecs from in-memory container bytes (`<= MAX_BUFFER_BYTES`).
     pub fn open_bytes(&mut self, data: Vec<u8>) -> Result<DiscoveredStream, &'static str> {
         if data.is_empty() || data.len() > MAX_BUFFER_BYTES {
             return Err("invalid input size");
@@ -614,7 +562,6 @@ impl MediaPipeline {
         (self.drained, self.idle, self.without_video) = (false, 0, false);
         self.info = DiscoveredStream::default();
 
-        // 1. Check for still AVIF image (`avif`/`mif1`, NOT animated `avis` with `moov` track).
         if looks_like_avif(&data) && !is_animated_avif(&data) {
             let img = crate::av1::decode_avif(&data)?;
             if img.width > self.max_width || img.height > self.max_height {
@@ -645,17 +592,14 @@ impl MediaPipeline {
             return Ok(self.info);
         }
 
-        // 2. Check for standard IVF container (`DKIF`).
         if data.len() >= 32 && &data[0..4] == b"DKIF" {
             return self.open_ivf(data);
         }
 
-        // 3. Check for raw Annex-B H.264 stream (`00 00 00 01` or `00 00 01`).
         if looks_like_raw_annexb(&data) {
             return self.open_annexb(&data);
         }
 
-        // 4. Probe MP4/ISOBMFF/animated-AVIF, WebM/MKV, Ogg, MP3, FLAC, WAV via Symphonia 0.6.1 + Opus.
         self.open_symphonia_source(Box::new(Cursor::new(data)))
     }
 
@@ -825,7 +769,6 @@ impl MediaPipeline {
             }
         }
 
-        // The longest track that is played, or what the container says of itself.
         let length_us = |duration: Option<Duration>, tb: Option<TimeBase>| {
             let (duration, tb) = (duration?, tb?);
             Some(ts_to_us(duration.get(), (tb.numer.get(), tb.denom.get())))
@@ -860,8 +803,6 @@ impl MediaPipeline {
         Ok(self.info)
     }
 
-    /// Seek to `target_us` microseconds, flushing ALL codec states (including `libvpx`)
-    /// and returning the actual seeked position strictly in **microseconds**.
     pub fn seek(&mut self, target_us: u64) -> Result<u64, &'static str> {
         (self.drained, self.idle, self.without_video) = (false, 0, false);
         if let Some(video) = self.video.as_mut() {
@@ -919,7 +860,6 @@ impl MediaPipeline {
         }
     }
 
-    /// Decode the next video frame or audio block, in the input's order.
     pub fn step(&mut self) -> DecodedOutput {
         if self.demux.is_none() {
             return DecodedOutput::NeedMoreData;
@@ -965,8 +905,6 @@ impl MediaPipeline {
         }
     }
 
-    /// Read the input's next packet. Audio is decoded at once; video is for
-    /// the track's decoder ([`Self::take_video`]).
     pub fn read(&mut self) -> Read {
         let Some(demux) = self.demux.as_mut() else {
             return Read::End;
@@ -1042,7 +980,6 @@ impl MediaPipeline {
                         }
                         Err(_) => {
                             self.errors = self.errors.saturating_add(1);
-                            // A reader that cannot go on says so for ever.
                             if self.errors > MAX_ERRORS {
                                 return Read::End;
                             }
@@ -1075,8 +1012,6 @@ impl MediaPipeline {
                                 *audio_channels = ch;
                                 let mut samples = vec![f32::MID; decoded.samples_interleaved()];
                                 decoded.copy_to_slice_interleaved(&mut samples);
-                                // What a codec puts out before the first sample of its
-                                // input, and what fills up its last packet, is not sound.
                                 let frames = samples.len() / ch;
                                 let to_frames =
                                     |ticks: u64| ts_to_rate(ticks, *audio_tb, rate).min(frames);
@@ -1096,8 +1031,6 @@ impl MediaPipeline {
                                     ch,
                                     &mut pcm,
                                 );
-                                // Packets follow each other without a gap; containers round
-                                // their times, some to a millisecond.
                                 let pts_us = next_audio_pts_us
                                     .filter(|next| next.abs_diff(at_us) < AUDIO_JITTER_US)
                                     .unwrap_or(at_us);
@@ -1144,7 +1077,6 @@ fn ts_to_us(pts: u64, tb: (u32, u32)) -> u64 {
     ((u128::from(pts) * u128::from(tb.0) * 1_000_000) / u128::from(tb.1.max(1))) as u64
 }
 
-/// A duration as a number of audio frames.
 fn ts_to_rate(ticks: u64, tb: (u32, u32), rate: u32) -> usize {
     let frames = u128::from(ticks) * u128::from(tb.0) * u128::from(rate);
     (frames / u128::from(tb.1.max(1))).min(usize::MAX as u128) as usize
@@ -1189,13 +1121,6 @@ fn looks_like_raw_annexb(data: &[u8]) -> bool {
         || (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1)
 }
 
-/// Split an H.264 Annex-B byte stream into Access Units (frames), properly keeping
-/// multi-slice frames (`first_mb_in_slice != 0`) grouped into a SINGLE access unit!
-///
-/// Per ITU-T H.264 §7.4.1.2.4, a new Access Unit begins on:
-/// - Access Unit Delimiter (`nal_type == 9`) or parameter sets (`7`/`8`/`6`) following VCL slices, OR
-/// - A VCL slice (`nal_type in {1, 2, 5}`) whose Exp-Golomb `first_mb_in_slice == 0`
-///   (bit 7 of the first byte after the NAL header is `1`!).
 pub fn split_annexb_access_units(data: &[u8]) -> Vec<Vec<u8>> {
     let mut starts = Vec::new();
     let mut i = 0usize;
@@ -1230,7 +1155,6 @@ pub fn split_annexb_access_units(data: &[u8]) -> Vec<Vec<u8>> {
         let nal_type = data.get(start + sc_len).map_or(0, |&b| b & 0x1F);
         let is_vcl = matches!(nal_type, 1 | 2 | 5);
         let is_new_au_non_vcl = matches!(nal_type, 6..=9);
-        // Exp-Golomb ue(v) == 0 encodes as a single leading '1' bit (MSB = 0x80).
         let is_first_slice = data
             .get(start + sc_len + 1)
             .is_some_and(|&b| (b & 0x80) != 0);

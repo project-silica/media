@@ -1,30 +1,14 @@
-//! Shared-memory ring buffers, a tear-free queue of video frames,
-//! full colorimetry YUV (I400/I420/I422/I444, BT.601/709/2020, limited/full) <->
-//! BGRA8888/NV12/I420 conversion, and phase-continuous filtered 48 kHz stereo S16LE
-//! audio resampling with normalized 5.1/7.1 downmix for `silica.media.Session`.
-//!
-//! All shared-memory layouts use fixed 64-byte cache-line headers and validate every
-//! header/offset against the mapped region's byte length before touching payload bytes,
-//! so a misbehaving peer can never cause out-of-bounds reads or writes.
-
 mod stretch;
 pub use stretch::TimeStretch;
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
-/// Hard maximum video width enforced across the media pipeline (4K UHD).
 pub const MAX_VIDEO_WIDTH: u32 = 3840;
-/// Hard maximum video height enforced across the media pipeline (4K UHD).
 pub const MAX_VIDEO_HEIGHT: u32 = 2160;
-/// Canonical output audio sample rate (matches `audiod`).
 pub const OUTPUT_SAMPLE_RATE_HZ: u32 = 48_000;
-/// Canonical output audio channels (stereo interleaved S16LE).
 pub const OUTPUT_CHANNELS: u32 = 2;
-/// Minimum required size for `bitstream_ring` and `audio_ring` (64 KiB).
 pub const MIN_RING_BYTES: usize = 64 * 1024;
-/// Default number of frames queued in `video_pool`.
 pub const VIDEO_POOL_SLOTS: usize = 3;
-/// Minimum slots accepted in a dynamically sized `VideoPool`.
 pub const MIN_VIDEO_POOL_SLOTS: usize = 2;
 
 const BITSTREAM_MAGIC: u32 = u32::from_le_bytes(*b"SMBS");
@@ -32,7 +16,6 @@ const VIDEO_POOL_MAGIC: u32 = u32::from_le_bytes(*b"SMVP");
 const AUDIO_RING_MAGIC: u32 = u32::from_le_bytes(*b"SMAR");
 const RING_VERSION: u32 = 1;
 
-/// Pixel format discriminant stored in `VideoPoolHeader` / `VideoSlotHeader`.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFmt {
@@ -49,7 +32,6 @@ impl PixelFmt {
         }
     }
 
-    /// Bytes needed for one frame of `(width, height)`.
     pub fn frame_bytes(self, width: u32, height: u32) -> Option<usize> {
         if width == 0 || height == 0 || width > MAX_VIDEO_WIDTH || height > MAX_VIDEO_HEIGHT {
             return None;
@@ -68,20 +50,14 @@ impl PixelFmt {
     }
 }
 
-/// YUV chroma subsampling layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromaLayout {
-    /// Monochrome (Y plane only, U/V assumed neutral 128).
     I400,
-    /// 4:2:0 (half width, half height chroma).
     I420,
-    /// 4:2:2 (half width, full height chroma).
     I422,
-    /// 4:4:4 (full width, full height chroma).
     I444,
 }
 
-/// YUV -> RGB color matrix standard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMatrix {
     Bt601,
@@ -89,16 +65,12 @@ pub enum ColorMatrix {
     Bt2020,
 }
 
-/// Sample luma/chroma quantization range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorRange {
-    /// Video/TV/studio swing (`Y in 16..=235`, `UV in 16..=240`).
     Limited,
-    /// Full/PC/JPEG swing (`Y, UV in 0..=255`).
     Full,
 }
 
-/// 64-byte shared header at offset 0 of `bitstream_ring`.
 #[repr(C, align(64))]
 pub struct BitstreamHeader {
     pub magic: AtomicU32,
@@ -107,42 +79,26 @@ pub struct BitstreamHeader {
     pub eos: AtomicU32,
     pub write_pos: AtomicU64,
     pub read_pos: AtomicU64,
-    /// Which of the reader's requests (`asked`) the bytes in the ring answer.
     pub generation: AtomicU64,
-    /// Where in the input the reader wants the bytes to go on.
     pub want_offset: AtomicU64,
-    /// Counts the reader's requests.
     pub asked: AtomicU64,
-    /// Length of the whole input, [`UNKNOWN_LENGTH`] if the writer has none.
     pub input_len: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<BitstreamHeader>() == 64);
 
-/// [`BitstreamHeader::input_len`] of an input whose length is not known.
 pub const UNKNOWN_LENGTH: u64 = u64::MAX;
 
-/// SPSC shared-memory bitstream ring (caller writes compressed bytes, decoder reads).
-///
-/// The reader may ask for the input from another offset ([`Self::ask`]). What
-/// is in the ring is then of no use to it, and it reads nothing until the
-/// writer answers ([`Self::restart`]), which alone moves both cursors.
 pub struct BitstreamRing {
     base: *mut u8,
     total_len: usize,
     capacity: usize,
 }
 
-// SAFETY: accessed via atomic header cursors and bounded volatile byte copies.
 unsafe impl Send for BitstreamRing {}
 unsafe impl Sync for BitstreamRing {}
 
 impl BitstreamRing {
-    /// Initialize a fresh `BitstreamRing` in caller-owned memory (`len >= MIN_RING_BYTES`).
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes
-    /// that outlives the returned `BitstreamRing`.
     pub unsafe fn init(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
             return None;
@@ -166,10 +122,6 @@ impl BitstreamRing {
         })
     }
 
-    /// Attach to an existing `BitstreamRing` mapped from a peer.
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned mapping of `len` bytes outliving `self`.
     pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
             return None;
@@ -203,7 +155,6 @@ impl BitstreamRing {
         self.total_len
     }
 
-    /// Unread bytes currently buffered in the ring.
     pub fn readable(&self) -> usize {
         let hdr = self.header();
         let w = hdr.write_pos.load(Ordering::Acquire);
@@ -211,12 +162,10 @@ impl BitstreamRing {
         w.saturating_sub(r).min(self.capacity as u64) as usize
     }
 
-    /// Free bytes available for writing.
     pub fn writable(&self) -> usize {
         self.capacity.saturating_sub(self.readable())
     }
 
-    /// Producer: write as many bytes of `src` as fit, returning bytes written.
     pub fn write(&self, src: &[u8]) -> usize {
         let hdr = self.header();
         let w = hdr.write_pos.load(Ordering::Relaxed);
@@ -240,17 +189,14 @@ impl BitstreamRing {
         n
     }
 
-    /// Producer: mark end-of-stream.
     pub fn set_eos(&self, eos: bool) {
         self.header().eos.store(u32::from(eos), Ordering::Release);
     }
 
-    /// Consumer: the producer has written the input to its end.
     pub fn is_eos(&self) -> bool {
         self.answered() && self.header().eos.load(Ordering::Acquire) != 0
     }
 
-    /// Consumer: read up to `dst.len()` bytes from the ring.
     pub fn read(&self, dst: &mut [u8]) -> usize {
         if !self.answered() {
             return 0;
@@ -276,16 +222,12 @@ impl BitstreamRing {
         n
     }
 
-    /// Consumer: ask for the input from `offset` on. Nothing is read until
-    /// the producer has restarted there.
     pub fn ask(&self, offset: u64) {
         let hdr = self.header();
         hdr.want_offset.store(offset, Ordering::Relaxed);
         hdr.asked.fetch_add(1, Ordering::Release);
     }
 
-    /// Producer: the request not answered yet, as what to give
-    /// [`Self::restart`] and the offset wanted.
     pub fn asked(&self) -> Option<(u64, u64)> {
         let hdr = self.header();
         let asked = hdr.asked.load(Ordering::Acquire);
@@ -293,7 +235,6 @@ impl BitstreamRing {
             .then(|| (asked, hdr.want_offset.load(Ordering::Relaxed)))
     }
 
-    /// Producer: empty the ring. What is written from now on answers `asked`.
     pub fn restart(&self, asked: u64) {
         let hdr = self.header();
         hdr.write_pos.store(0, Ordering::Relaxed);
@@ -302,27 +243,23 @@ impl BitstreamRing {
         hdr.generation.store(asked, Ordering::Release);
     }
 
-    /// Consumer: what is in the ring is what it asked for.
     pub fn answered(&self) -> bool {
         let hdr = self.header();
         hdr.generation.load(Ordering::Acquire) == hdr.asked.load(Ordering::Relaxed)
     }
 
-    /// Producer: the length of the whole input, if it is known.
     pub fn set_input_len(&self, len: Option<u64>) {
         self.header()
             .input_len
             .store(len.unwrap_or(UNKNOWN_LENGTH), Ordering::Release);
     }
 
-    /// Consumer: the length of the whole input, if it is known.
     pub fn input_len(&self) -> Option<u64> {
         let len = self.header().input_len.load(Ordering::Acquire);
         (len != UNKNOWN_LENGTH).then_some(len)
     }
 }
 
-/// 64-byte header at offset 0 of `video_pool`.
 #[repr(C, align(64))]
 pub struct VideoPoolHeader {
     pub magic: AtomicU32,
@@ -336,11 +273,6 @@ pub struct VideoPoolHeader {
     pub _reserved: [u64; 3],
 }
 
-/// 64-byte seqlock header at the start of each video pool slot.
-///
-/// `seqlock` is odd while the producer is mutating slot metadata/pixels and even
-/// once a consistent frame is published; readers verify `seqlock_before == seqlock_after`
-/// (and even) so partial/torn frames are never observed.
 #[repr(C, align(64))]
 pub struct VideoSlotHeader {
     pub seq: AtomicU64,
@@ -358,7 +290,6 @@ pub struct VideoSlotHeader {
 const _: () = assert!(core::mem::size_of::<VideoPoolHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<VideoSlotHeader>() == 64);
 
-/// Metadata for one decoded video frame read from a `VideoPool` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoFrameMeta {
     pub seq: u64,
@@ -370,7 +301,6 @@ pub struct VideoFrameMeta {
     pub data_len: usize,
 }
 
-/// Dynamically sized, tear-free seqlock shared-memory video frame pool (720p / 1080p / 4K).
 pub struct VideoPool {
     base: *mut u8,
     total_len: usize,
@@ -383,8 +313,6 @@ unsafe impl Send for VideoPool {}
 unsafe impl Sync for VideoPool {}
 
 impl VideoPool {
-    /// Minimum byte size (before rounding up to a power-of-two `Frame`) for a 3-slot pool
-    /// sized to `(max_width, max_height)` (720p, 1080p, or 4K UHD).
     pub fn required_bytes(
         pixel_format: PixelFmt,
         max_width: u32,
@@ -393,7 +321,6 @@ impl VideoPool {
         Self::required_bytes_for_slots(pixel_format, max_width, max_height, VIDEO_POOL_SLOTS)
     }
 
-    /// Minimum byte size for `slots` (`>= 2`) slots of `(max_width, max_height)`.
     pub fn required_bytes_for_slots(
         pixel_format: PixelFmt,
         max_width: u32,
@@ -408,7 +335,6 @@ impl VideoPool {
         64usize.checked_add(slot.checked_mul(slots)?)
     }
 
-    /// Minimum power-of-two `Frame` exponent (`bits`) holding a 3-slot pool for `(max_width, max_height)`.
     pub fn required_frame_bits(
         pixel_format: PixelFmt,
         max_width: u32,
@@ -420,18 +346,10 @@ impl VideoPool {
         Some(bits.max(12))
     }
 
-    /// Initialize an empty `VideoPool` in caller-owned memory.
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes.
     pub unsafe fn init(base: *mut u8, len: usize, pixel_format: PixelFmt) -> Option<Self> {
         unsafe { Self::init_with_slots(base, len, pixel_format, VIDEO_POOL_SLOTS) }
     }
 
-    /// Initialize a `VideoPool` with explicit `slot_count` (`2..=8`) sized cleanly to `len`.
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned readable/writable mapping of `len` bytes.
     pub unsafe fn init_with_slots(
         base: *mut u8,
         len: usize,
@@ -479,10 +397,6 @@ impl VideoPool {
         })
     }
 
-    /// Attach to an existing caller-lent `VideoPool`.
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned mapping of `len` bytes.
     pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len < 4096 || !(base as usize).is_multiple_of(64) {
             return None;
@@ -542,8 +456,6 @@ impl VideoPool {
         self.total_len
     }
 
-    /// Producer (decoder): publish one decoded frame into the next slot with odd/even
-    /// seqlock fencing so concurrent readers never observe a torn frame.
     pub fn publish_frame(
         &self,
         pts_us: u64,
@@ -561,7 +473,6 @@ impl VideoPool {
         let slot_idx = ((next_seq - 1) as usize) % self.slot_count;
         let sh = self.slot_header(slot_idx);
 
-        // Begin seqlock write section (odd).
         let cur_sl = sh.seqlock.load(Ordering::Relaxed);
         let odd = (cur_sl | 1).wrapping_add(if cur_sl & 1 == 1 { 2 } else { 0 });
         sh.seqlock.store(odd, Ordering::Release);
@@ -579,14 +490,11 @@ impl VideoPool {
         sh.data_len.store(pixels.len() as u32, Ordering::Relaxed);
         sh.seq.store(next_seq, Ordering::Relaxed);
 
-        // End seqlock write section (even).
         sh.seqlock.store(odd.wrapping_add(1), Ordering::Release);
         hdr.published_seq.store(next_seq, Ordering::Release);
         Some(next_seq)
     }
 
-    /// Producer: whether a slot is free, so that publishing replaces no frame
-    /// the consumer has not read.
     pub fn has_room(&self) -> bool {
         let hdr = self.header();
         let published = hdr.published_seq.load(Ordering::Relaxed);
@@ -594,14 +502,12 @@ impl VideoPool {
         published.saturating_sub(consumed) < self.slot_count as u64
     }
 
-    /// Producer, while the consumer does not read: forget what it has not read.
     pub fn discard_unread(&self) {
         let hdr = self.header();
         hdr.consumed_seq
             .store(hdr.published_seq.load(Ordering::Relaxed), Ordering::Release);
     }
 
-    /// Consumer: presentation time of the next frame, without taking it.
     pub fn next_pts_us(&self) -> Option<u64> {
         let seq = self.next_seq()?;
         Some(
@@ -621,9 +527,6 @@ impl VideoPool {
         (seq.wrapping_sub(1) % self.slot_count as u64) as usize
     }
 
-    /// Consumer: take the next frame, its pixels into `dst`, and free its slot.
-    /// `None` if there is none, or if the producer did not keep to the pool's
-    /// rules and the frame cannot be read; its slot is free then as well.
     pub fn take_next(&self, dst: &mut Vec<u8>) -> Option<VideoFrameMeta> {
         let seq = self.next_seq()?;
         let slot_idx = self.slot_of(seq);
@@ -647,7 +550,6 @@ impl VideoPool {
         let whole = before & 1 == 0 && sh.seqlock.load(Ordering::Acquire) == before;
         self.header().consumed_seq.store(seq, Ordering::Release);
         let pixel_format = pixel_format?;
-        // What the sizes say has to be there.
         let fits = pixel_format.frame_bytes(width, height) == Some(data_len);
         (whole && fits).then_some(VideoFrameMeta {
             seq,
@@ -661,7 +563,6 @@ impl VideoPool {
     }
 }
 
-/// 64-byte shared header at offset 0 of `audio_ring`.
 #[repr(C, align(64))]
 pub struct AudioRingHeader {
     pub magic: AtomicU32,
@@ -672,16 +573,12 @@ pub struct AudioRingHeader {
     pub _pad: u32,
     pub write_frame: AtomicU64,
     pub read_frame: AtomicU64,
-    /// The presentation time frame 0 of the ring would have had, in
-    /// microseconds and possibly before 0: one number, so that the time of
-    /// any frame follows from its place.
     pub origin_us: AtomicI64,
     pub _reserved: [u64; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioRingHeader>() == 64);
 
-/// SPSC shared-memory audio PCM ring (`48_000 Hz`, stereo interleaved `i16`, 4 bytes/frame).
 pub struct AudioRing {
     base: *mut u8,
     capacity_frames: usize,
@@ -691,12 +588,8 @@ unsafe impl Send for AudioRing {}
 unsafe impl Sync for AudioRing {}
 
 impl AudioRing {
-    const FRAME_BYTES: usize = 4; // 2 channels * sizeof(i16)
+    const FRAME_BYTES: usize = 4;
 
-    /// Initialize a fresh `AudioRing` in caller-owned memory (`len >= MIN_RING_BYTES`).
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned mapping of `len` bytes.
     pub unsafe fn init(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
             return None;
@@ -719,10 +612,6 @@ impl AudioRing {
         })
     }
 
-    /// Attach to an existing caller-lent `AudioRing`.
-    ///
-    /// # Safety
-    /// `base` must point to a valid, 64-byte-aligned mapping of `len` bytes.
     pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
         if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
             return None;
@@ -762,7 +651,6 @@ impl AudioRing {
         (u128::from(frames) * 1_000_000 / u128::from(OUTPUT_SAMPLE_RATE_HZ)) as i64
     }
 
-    /// Consumer: presentation time of the next frame it reads.
     pub fn next_pts_us(&self) -> i64 {
         let hdr = self.header();
         let read = hdr.read_frame.load(Ordering::Relaxed);
@@ -771,8 +659,6 @@ impl AudioRing {
             .saturating_add(Self::frames_to_us(read))
     }
 
-    /// Producer (decoder): write stereo interleaved `i16` samples (`src.len()` must be even).
-    /// Returns stereo frames written.
     pub fn write_stereo_i16(&self, src: &[i16], pts_us: u64) -> usize {
         let want_frames = src.len() / 2;
         if want_frames == 0 {
@@ -808,8 +694,6 @@ impl AudioRing {
         n
     }
 
-    /// Consumer (browser/player): read stereo interleaved `i16` samples into `dst`.
-    /// Returns stereo frames read.
     pub fn read_stereo_i16(&self, dst: &mut [i16]) -> usize {
         let want_frames = dst.len() / 2;
         if want_frames == 0 {
@@ -873,9 +757,6 @@ unsafe fn volatile_copy_from(dst: &mut [u8], src: *const u8) {
     }
 }
 
-/// Convert 8-bit planar YUV (`I400`/`I420`/`I422`/`I444`) with exact
-/// `ColorMatrix` (`BT.601`/`BT.709`/`BT.2020`) and `ColorRange` (`Limited`/`Full`)
-/// to packed `BGRA8888`.
 #[allow(clippy::too_many_arguments)]
 pub fn yuv_to_bgra8888(
     y: &[u8],
@@ -892,22 +773,12 @@ pub fn yuv_to_bgra8888(
     out: &mut Vec<u8>,
 ) {
     out.resize(width * height * 4, 0);
-    // Fixed-point Q8 coefficients (scaled by 256):
-    // R = (cy*Y' + crv*V' + 128) >> 8
-    // G = (cy*Y' - cgu*U' - cgv*V' + 128) >> 8
-    // B = (cy*Y' + cbu*U' + 128) >> 8
     let (y_off, cy, crv, cgu, cgv, cbu): (i32, i32, i32, i32, i32, i32) = match (matrix, range) {
-        // BT.601 limited: Y' = Y-16, Kr=0.299, Kb=0.114
         (ColorMatrix::Bt601, ColorRange::Limited) => (16, 298, 409, 100, 208, 516),
-        // BT.601 full: Y' = Y
         (ColorMatrix::Bt601, ColorRange::Full) => (0, 256, 359, 88, 183, 454),
-        // BT.709 limited: Kr=0.2126, Kb=0.0722
         (ColorMatrix::Bt709, ColorRange::Limited) => (16, 298, 459, 55, 136, 541),
-        // BT.709 full
         (ColorMatrix::Bt709, ColorRange::Full) => (0, 256, 403, 48, 120, 475),
-        // BT.2020 limited: Kr=0.2627, Kb=0.0593
         (ColorMatrix::Bt2020, ColorRange::Limited) => (16, 298, 430, 48, 167, 548),
-        // BT.2020 full
         (ColorMatrix::Bt2020, ColorRange::Full) => (0, 256, 377, 42, 146, 481),
     };
 
@@ -951,8 +822,6 @@ pub fn yuv_to_bgra8888(
     }
 }
 
-/// Convert 8-bit planar YUV (`I400`/`I420`/`I422`/`I444`) to packed `NV12`
-/// (Y plane + 4:2:0 interleaved UV plane).
 #[allow(clippy::too_many_arguments)]
 pub fn yuv_to_nv12(
     y: &[u8],
@@ -1036,7 +905,6 @@ pub fn yuv_to_nv12(
     }
 }
 
-/// Convert 8-bit planar YUV420 (`y`, `u`, `v`) to packed `BGRA8888` (BT.709 limited-range).
 #[allow(clippy::too_many_arguments)]
 pub fn yuv420p8_to_bgra8888(
     y: &[u8],
@@ -1065,7 +933,6 @@ pub fn yuv420p8_to_bgra8888(
     );
 }
 
-/// Convert 8-bit planar YUV420 (`y`, `u`, `v`) to packed `NV12` (Y plane + interleaved UV).
 #[allow(clippy::too_many_arguments)]
 pub fn yuv420p8_to_nv12(
     y: &[u8],
@@ -1092,8 +959,6 @@ pub fn yuv420p8_to_nv12(
     );
 }
 
-/// Convert packed `BGRA8888` frame (e.g. from `Screencast` or `Camera`) into 8-bit
-/// planar I420 (BT.709 limited-range) suitable for VP8/VP9/H.264 WebRTC encoders.
 pub fn bgra8888_to_i420(bgra: &[u8], width: usize, height: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut y = vec![0u8; width * height];
     let uv_w = width.div_ceil(2);
@@ -1107,7 +972,6 @@ pub fn bgra8888_to_i420(bgra: &[u8], width: usize, height: usize) -> (Vec<u8>, V
             let b = i32::from(bgra[o]);
             let g = i32::from(bgra[o + 1]);
             let r = i32::from(bgra[o + 2]);
-            // BT.709 limited-range Y = 16 + (47*R + 157*G + 16*B) >> 8
             y[row * width + col] =
                 (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8;
         }
@@ -1130,7 +994,6 @@ pub fn bgra8888_to_i420(bgra: &[u8], width: usize, height: usize) -> (Vec<u8>, V
             let r = rs / 4;
             let g = gs / 4;
             let b = bs / 4;
-            // BT.709 limited-range U/V
             u[ur * uv_w + uc] =
                 (128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
             v[ur * uv_w + uc] =
@@ -1140,8 +1003,6 @@ pub fn bgra8888_to_i420(bgra: &[u8], width: usize, height: usize) -> (Vec<u8>, V
     (y, u, v)
 }
 
-/// Normalize arbitrary multi-channel `f32` frame (`1..=8` channels) to stereo `(L, R)`
-/// with guaranteed unity-sum ITU-R BS.775 downmix weights (zero clipping on 5.1/7.1).
 #[inline]
 pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
     match frame.len() {
@@ -1149,19 +1010,14 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
         1 => (frame[0], frame[0]),
         2 => (frame[0], frame[1]),
         3 => {
-            // L, R, C: 1 + 0.7071 = 1.7071 -> norm: 0.5858, 0.4142
             let c = frame[2] * 0.4142;
             (frame[0] * 0.5858 + c, frame[1] * 0.5858 + c)
         }
-        4 => {
-            // Quad: L, R, Ls, Rs -> norm: 0.5858, 0.4142
-            (
-                frame[0] * 0.5858 + frame[2] * 0.4142,
-                frame[1] * 0.5858 + frame[3] * 0.4142,
-            )
-        }
+        4 => (
+            frame[0] * 0.5858 + frame[2] * 0.4142,
+            frame[1] * 0.5858 + frame[3] * 0.4142,
+        ),
         6 => {
-            // 5.1: L, R, C, LFE, Ls, Rs -> weights (1.0, 0.7071, 0.7071) / 2.4142 = (0.4142, 0.2929, 0.2929)
             let c = frame[2] * 0.2929;
             (
                 frame[0] * 0.4142 + c + frame[4] * 0.2929,
@@ -1169,7 +1025,6 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
             )
         }
         8 => {
-            // 7.1: L, R, C, LFE, BL, BR, SL, SR -> (1.0, 0.7071, 0.7071, 0.7071) / 3.1213 = (0.3204, 0.2265, 0.2265, 0.2265)
             let c = frame[2] * 0.2265;
             (
                 frame[0] * 0.3204 + c + frame[4] * 0.2265 + frame[6] * 0.2265,
@@ -1198,8 +1053,6 @@ pub fn downmix_frame_to_stereo(frame: &[f32]) -> (f32, f32) {
     }
 }
 
-/// Phase-continuous 4-tap Catmull-Rom + anti-alias low-pass audio resampler converting
-/// arbitrary channel/rate interleaved `f32` PCM streams into `48_000 Hz` stereo `i16`.
 #[derive(Clone, Debug)]
 pub struct AudioResampler {
     src_rate_hz: u32,
@@ -1221,7 +1074,6 @@ impl AudioResampler {
         Self::to_rate(src_rate_hz, OUTPUT_SAMPLE_RATE_HZ)
     }
 
-    /// One whose output has another rate than `48_000 Hz`.
     pub fn to_rate(src_rate_hz: u32, dst_rate_hz: u32) -> Self {
         Self {
             src_rate_hz: src_rate_hz.max(1),
@@ -1265,8 +1117,6 @@ impl AudioResampler {
         }
     }
 
-    /// Resample one packet of `interleaved_f32` (`src_rate_hz`, `src_channels`) into
-    /// the output's rate as stereo interleaved `i16` while maintaining continuous phase across packets.
     pub fn process(
         &mut self,
         interleaved_f32: &[f32],
@@ -1359,7 +1209,6 @@ impl AudioResampler {
     }
 }
 
-/// Stateless one-shot helper for single-buffer resampling + normalized downmix to 48 kHz stereo `i16`.
 pub fn resample_to_48k_stereo_i16(
     interleaved_f32: &[f32],
     src_rate_hz: u32,
@@ -1403,7 +1252,6 @@ mod tests {
 
     #[test]
     fn video_pool_seqlock_dynamic_sizing_and_color_matrices() {
-        // Dynamic sizing helpers cover 720p, 1080p, and 4K UHD.
         assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 1280, 720).unwrap() >= 24);
         assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 1920, 1080).unwrap() >= 25);
         assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 3840, 2160).unwrap() >= 27);
@@ -1433,7 +1281,6 @@ mod tests {
         assert_eq!(bgra709.len(), 64);
         assert!(bgra709[1] > 200 && bgra709[0] < 30 && bgra709[2] < 30 && bgra709[3] == 255);
 
-        // Full-range Y=255 -> pure white (255,255,255,255).
         let mut white = Vec::new();
         yuv_to_bgra8888(
             &[255u8; 4],
@@ -1462,8 +1309,6 @@ mod tests {
         assert_eq!(read_back, bgra709);
         assert!(pool.take_next(&mut read_back).is_none());
 
-        // Frames are a queue: each is read once, in order, and none replaced
-        // while there is no room.
         for pts in 0..pool.slot_count() as u64 {
             assert!(pool.has_room());
             pool.publish_frame(pts, 4, 4, 16, PixelFmt::Bgra8888, &bgra709);
@@ -1473,7 +1318,6 @@ mod tests {
         assert!(pool.has_room());
         pool.discard_unread();
         assert_eq!(pool.next_pts_us(), None);
-        // A frame that says it is larger than what it brings is not given out.
         pool.publish_frame(9, 400, 400, 1600, PixelFmt::Bgra8888, &bgra709);
         assert!(pool.take_next(&mut read_back).is_none());
         assert!(pool.has_room() && pool.next_pts_us().is_none());
@@ -1487,13 +1331,11 @@ mod tests {
 
     #[test]
     fn audio_resampler_phase_continuity_and_normalized_surround_downmix() {
-        // 5.1 & 7.1 full-scale input must stay within [-1.0, 1.0] (unity normalized).
         let (l51, r51) = downmix_frame_to_stereo(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
         assert!((l51 - 1.0).abs() < 0.01 && (r51 - 1.0).abs() < 0.01);
         let (l71, r71) = downmix_frame_to_stereo(&[1.0; 8]);
         assert!((l71 - 1.0).abs() < 0.01 && (r71 - 1.0).abs() < 0.01);
 
-        // Stateful phase-continuous resampling across chunk boundaries preserves DC smoothly.
         let mut r = AudioResampler::new(44_100);
         let dc = vec![0.5f32; 441];
         let mut out1 = Vec::new();

@@ -1,11 +1,3 @@
-//! Isolated, zero-authority media codec sandbox (`silica-media-decoder`).
-//!
-//! Capabilities held: ONLY `silica.media.Session` server endpoint at `FIRST_GRANT + 0`.
-//! Zero filesystem, zero network, zero UI, zero audio, zero device capabilities.
-//!
-//! Decoding is [`media_core::session`]'s: no request waits for a frame being
-//! decoded. A `CapNotice` ends the session of a client that went.
-
 #![allow(unexpected_cfgs)]
 use media_core::session::Session;
 use media_core::{AudioKind, DiscoveredStream, VideoKind};
@@ -81,8 +73,6 @@ fn to_stream_info(d: DiscoveredStream, pf: PixelFmt) -> StreamInfo {
 }
 
 struct ActiveSession {
-    /// Its threads use the memory and the notification below, which therefore
-    /// go after it.
     session: Session,
     pixel_format: PixelFmt,
     _bitstream_mem: PeerMem,
@@ -119,7 +109,6 @@ impl MediaServer {
     }
 }
 
-/// Ends the session as soon as the client exits or revokes what it lent.
 fn client_death_watcher(note: Arc<OwnedObject>, active: Arc<Mutex<Option<ActiveSession>>>) {
     while wait_notification(note.slot(), WaitMode::Forever).is_some() {
         let mut active = active.lock().unwrap();
@@ -170,15 +159,11 @@ impl Server<CapHandle> for MediaServer {
         let bitstream_mem = map(bitstream_ring)?;
         let video_mem = map(video_pool)?;
         let audio_mem = map(audio_ring)?;
-        // SAFETY: each is mapped for its whole length, page-aligned, and goes
-        // after the session that uses it.
         let ring =
             unsafe { BitstreamRing::attach(bitstream_mem.as_mut_ptr(), bitstream_mem.len()) }
                 .ok_or(Error::BadMemory)?;
-        // SAFETY: as above.
         let pool = unsafe { VideoPool::attach(video_mem.as_mut_ptr(), video_mem.len()) }
             .ok_or(Error::BadMemory)?;
-        // SAFETY: as above.
         let audio = unsafe { AudioRing::attach(audio_mem.as_mut_ptr(), audio_mem.len()) }
             .ok_or(Error::BadMemory)?;
 
@@ -214,8 +199,6 @@ impl Server<CapHandle> for MediaServer {
     fn push_data(&mut self, _bytes_written: u32, eos: bool) -> Result<PushDataReply, Error> {
         #[cfg(feature = "fault-hook")]
         if _bytes_written == 0xDEAD_BEEF {
-            // Harness-only Move #5 fault-isolation test: deliberate null dereference
-            // so the kernel delivers a page-fault report to the parent's fault endpoint.
             unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
         }
         self.with(|active| {
@@ -253,7 +236,6 @@ impl Server<CapHandle> for MediaServer {
                 video_pts_us: progress.video_pts_us,
                 audio_pts_us: progress.audio_pts_us,
                 buffered_bytes: u32::try_from(progress.buffered_bytes).unwrap_or(u32::MAX),
-                // Output waits for room.
                 dropped_frames: 0,
                 decode_errors: progress.errors,
                 info: to_stream_info(progress.info, active.pixel_format),
@@ -273,14 +255,11 @@ impl Server<CapHandle> for MediaServer {
         let pixel_format = from_idl_pixel_fmt(pixel_format)?;
         self.with(|active| {
             let video_mem = map(video_pool)?;
-            // SAFETY: it is mapped for its whole length, page-aligned, and goes
-            // after the session that uses it.
             let pool = unsafe { VideoPool::attach(video_mem.as_mut_ptr(), video_mem.len()) }
                 .ok_or(Error::BadMemory)?;
             active
                 .session
                 .reconfigure(pool, pixel_format, (max_width, max_height));
-            // The session has let go of the pool before.
             active.video_mem = video_mem;
             active.pixel_format = pixel_format;
             let info = to_stream_info(active.session.progress().info, pixel_format);
@@ -299,7 +278,6 @@ impl Server<CapHandle> for MediaServer {
 fn main() {
     #[cfg(target_os = "silica")]
     {
-        // Zero-authority sanity check: confirm no ambient filesystem or network capabilities exist.
         debug_assert!(std::fs::File::open("/bundle/nonexistent").is_err());
 
         let endpoint = grant_slot(0);
