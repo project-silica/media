@@ -1,7 +1,3 @@
-//! Host integration & adversarial tests across ALL real upstream codecs:
-//! AV1 (`rav1d`), VP9 & VP8 (`libvpx`), H.264 (`openh264`), Opus (`symphonia-opus`),
-//! AAC, Vorbis, MP3, FLAC (`symphonia`), and AVIF (`rav1d` + ISOBMFF).
-
 use media_core::av1::decode_avif;
 use media_core::{AudioKind, DecodedOutput, MediaPipeline, VideoKind};
 use media_ring::PixelFmt;
@@ -250,7 +246,6 @@ fn avif_still_image_real_decode() {
 
 #[test]
 fn hostile_and_oversized_bitstreams_fail_closed() {
-    // 1. Oversized IVF dimensions (> 4K UHD) must be rejected immediately.
     let mut bad_ivf = vec![0u8; 44];
     bad_ivf[0..4].copy_from_slice(b"DKIF");
     bad_ivf[8..12].copy_from_slice(b"AV01");
@@ -259,7 +254,6 @@ fn hostile_and_oversized_bitstreams_fail_closed() {
     let mut pipe = MediaPipeline::new(PixelFmt::Bgra8888, 3840, 2160);
     assert!(pipe.open_bytes(bad_ivf).is_err());
 
-    // 2. Truncated / garbage containers must never panic.
     for garbage in [
         vec![],
         vec![0xFFu8; 64],
@@ -285,7 +279,6 @@ fn webrtc_vp8_vp9_h264_opus_encoders_roundtrip() {
     use media_core::{OpusApplication, OpusEncoder, OpusRawDecoder};
     use media_ring::bgra8888_to_i420;
 
-    // Generate a 128x96 gradient BGRA frame and convert to I420.
     let (w, h) = (128u32, 96u32);
     let mut bgra = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
@@ -299,7 +292,6 @@ fn webrtc_vp8_vp9_h264_opus_encoders_roundtrip() {
     }
     let (y, u, v) = bgra8888_to_i420(&bgra, w as usize, h as usize);
 
-    // 1. VP8 encode -> decode roundtrip with PTS propagation & EOS drain.
     let mut vp8_enc = VpxEncoder::new(VpxCodec::Vp8, w, h, 30, 500).expect("vp8 enc");
     let mut vp8_dec = VpxDecoder::new(VpxCodec::Vp8).expect("vp8 dec");
     let pkts = vp8_enc
@@ -318,7 +310,6 @@ fn webrtc_vp8_vp9_h264_opus_encoders_roundtrip() {
         .expect("vp8 decode after reset");
     assert_eq!(frames2[0].pts_us, Some(99_000));
 
-    // 1b. VP9 encode -> decode roundtrip.
     let mut vp9_enc = VpxEncoder::new(VpxCodec::Vp9, w, h, 30, 500).expect("vp9 enc");
     let mut vp9_dec = VpxDecoder::new(VpxCodec::Vp9).expect("vp9 dec");
     let pkts9 = vp9_enc
@@ -332,7 +323,6 @@ fn webrtc_vp8_vp9_h264_opus_encoders_roundtrip() {
     assert_eq!(frames9[0].pts_us, Some(55_000));
     assert_eq!((frames9[0].width, frames9[0].height), (w, h));
 
-    // 2. H.264 encode -> decode roundtrip + drain.
     let mut h264_enc = H264Encoder::new(w, h, 30.0, 500_000, false).expect("h264 enc");
     let mut h264_dec = H264Decoder::new(None).expect("h264 dec");
     let au = h264_enc.encode_i420(&y, &u, &v, true).expect("h264 encode");
@@ -345,7 +335,6 @@ fn webrtc_vp8_vp9_h264_opus_encoders_roundtrip() {
     assert_eq!(f.pts_us, Some(77_000));
     let _ = h264_dec.drain(w, h).expect("h264 drain");
 
-    // 3. Opus mic encode -> decode roundtrip.
     let mut op_enc = OpusEncoder::new(48_000, 1, OpusApplication::Voip).expect("opus enc");
     let mut op_dec = OpusRawDecoder::new(48_000, 1).expect("opus dec");
     let pcm: Vec<i16> = (0..960)
@@ -365,16 +354,9 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
     use std::sync::Arc;
     use std::thread;
 
-    // 1. Multi-slice Annex-B splitting keeps slices of the same frame in ONE access unit.
-    // AU 1: SPS(7), PPS(8), IDR slice 0 (first_mb=0 -> 0x80), IDR slice 1 (first_mb=1 -> 0x40)
-    // AU 2: non-IDR slice 0 (first_mb=0 -> 0x80), non-IDR slice 1 (first_mb=2 -> 0x60)
     let stream_bytes = [
-        0, 0, 0, 1, 0x67, 0x42, 0x00, // SPS
-        0, 0, 0, 1, 0x68, 0xCE, // PPS
-        0, 0, 0, 1, 0x65, 0x88, 0x01, // IDR slice 0 (bit7=1 -> first_mb_in_slice=0)
-        0, 0, 0, 1, 0x65, 0x44, 0x02, // IDR slice 1 (bit7=0 -> continuation slice)
-        0, 0, 0, 1, 0x41, 0x9A, 0x03, // P slice 0 (bit7=1 -> new AU!)
-        0, 0, 0, 1, 0x41, 0x60, 0x04, // P slice 1 (bit7=0 -> same AU!)
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 0x88, 0x01, 0, 0,
+        0, 1, 0x65, 0x44, 0x02, 0, 0, 0, 1, 0x41, 0x9A, 0x03, 0, 0, 0, 1, 0x41, 0x60, 0x04,
     ];
     let aus = split_annexb_access_units(&stream_bytes);
     assert_eq!(
@@ -384,7 +366,6 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
         aus.len()
     );
 
-    // 2. 10-bit VP9 & 10-bit AV1 real decode.
     let vp9_10 = gen_ffmpeg(
         "test_vp9_10bit.webm",
         &[
@@ -406,7 +387,6 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
     assert_eq!(info10.video_codec, VideoKind::Vp9);
     assert!(vf10 >= 2 && px10.iter().any(|&b| b != 0));
 
-    // 3. Streaming RingMediaSource concurrent chunk feeding + seek returning microseconds.
     let webm = gen_ffmpeg(
         "test_stream_seek.webm",
         &[
@@ -465,7 +445,6 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
         "expected >= 10 streamed VP8 frames, got {got_v}"
     );
 
-    // Seek to 500_000 us on WebM must return microseconds (not raw ms ticks) and flush libvpx cleanly.
     let mut seek_pipe = MediaPipeline::new(PixelFmt::Bgra8888, 1280, 720);
     seek_pipe.open_bytes(webm).unwrap();
     let actual_us = seek_pipe.seek(500_000).expect("seek to 500ms");
@@ -481,8 +460,6 @@ fn streaming_pipe_seek_microseconds_10bit_and_multislice_annexb() {
     }
 }
 
-/// Files the fuzzer made: sums that overflowed, pictures of gigabytes, and
-/// files of a few kilobytes that claim billions of packets. They end, soon.
 #[test]
 fn files_that_claim_too_much_end_soon() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hostile");

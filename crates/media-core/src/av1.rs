@@ -1,5 +1,3 @@
-//! Real upstream `rav1d` (Rust port of `dav1d`) AV1 video & AVIF still/tiled/alpha/transform decoder.
-
 use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
@@ -20,8 +18,6 @@ use rav1d::src::lib::{
 };
 use std::collections::BTreeMap;
 
-/// One decoded 8-bit normalized planar YUV frame from `rav1d`
-/// (supports 8/10/12-bit input, I400/I420/I422/I444, full colorimetry, and B-frame PTS).
 #[derive(Clone, Debug)]
 pub struct Av1Frame {
     pub width: u32,
@@ -37,7 +33,6 @@ pub struct Av1Frame {
     pub uv_stride: usize,
 }
 
-/// Decoded AVIF still image (BGRA8888, with alpha, grid tiling, and `clap`/`irot`/`imir` applied).
 #[derive(Clone, Debug)]
 pub struct DecodedImage {
     pub width: u32,
@@ -45,12 +40,10 @@ pub struct DecodedImage {
     pub bgra: Vec<u8>,
 }
 
-/// Owned multi-threaded, SIMD-accelerated `rav1d` AV1 decoder.
 pub struct Av1Decoder {
     ctx: Option<Dav1dContext>,
 }
 
-// SAFETY: `Dav1dContext` is exclusively owned by `Av1Decoder` (`&mut self`).
 unsafe impl Send for Av1Decoder {}
 
 impl Av1Decoder {
@@ -96,7 +89,6 @@ impl Av1Decoder {
         }
     }
 
-    /// Feed one AV1 OBU temporal unit with codec-propagated `pts_us` and drain ready pictures.
     pub fn decode_with_pts(
         &mut self,
         packet: &[u8],
@@ -138,7 +130,6 @@ impl Av1Decoder {
         Ok(frames)
     }
 
-    /// Backwards-compatible decode without explicit PTS.
     pub fn decode(
         &mut self,
         packet: &[u8],
@@ -148,7 +139,6 @@ impl Av1Decoder {
         self.decode_with_pts(packet, 0, max_width, max_height)
     }
 
-    /// Drain all remaining buffered pictures at end-of-stream.
     pub fn drain(&mut self, max_width: u32, max_height: u32) -> Result<Vec<Av1Frame>, i32> {
         let Some(ctx) = self.ctx else {
             return Ok(Vec::new());
@@ -326,11 +316,6 @@ fn extract_picture(
     }))
 }
 
-// ---------------------------------------------------------------------------
-// Full AVIF Decoder (Single-Item, Tiled Grid, Alpha Auxiliary, clap/irot/imir, avis detection)
-// ---------------------------------------------------------------------------
-
-/// Return `true` if `file` is an animated AVIF (`avis` brand AND contains a `moov` track box).
 pub fn is_animated_avif(file: &[u8]) -> bool {
     if file.len() < 16 || &file[4..8] != b"ftyp" {
         return false;
@@ -366,9 +351,9 @@ pub fn is_animated_avif(file: &[u8]) -> bool {
 
 #[derive(Clone, Debug, Default)]
 struct ItemTransforms {
-    irot_ccw_quarters: u8,              // 0, 1 (90 CCW), 2 (180), 3 (270 CCW)
-    imir_axis: Option<u8>, // 0 = vertical flip (top-bottom), 1 = horizontal flip (left-right)
-    clap: Option<(u32, u32, i32, i32)>, // (crop_w, crop_h, horiz_off, vert_off)
+    irot_ccw_quarters: u8,
+    imir_axis: Option<u8>,
+    clap: Option<(u32, u32, i32, i32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -386,9 +371,7 @@ struct MetaIndex {
     item_types: BTreeMap<u32, [u8; 4]>,
     item_extents: BTreeMap<u32, Vec<(usize, usize)>>,
     idat: Option<Vec<u8>>,
-    /// `dimg` refs: grid_item_id -> ordered tile item_ids.
     dimg_refs: BTreeMap<u32, Vec<u32>>,
-    /// `auxl` refs: target_item_id -> aux item_ids.
     auxl_refs: BTreeMap<u32, Vec<u32>>,
     props: Vec<ItemProp>,
     item_props: BTreeMap<u32, Vec<usize>>,
@@ -444,8 +427,6 @@ impl MetaIndex {
     }
 }
 
-/// Decode an AVIF still image (single-item, tiled `grid`, optional `auxl` alpha plane,
-/// and `clap`/`irot`/`imir` transforms) into `BGRA8888`.
 pub fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return Err("not an ISOBMFF/AVIF file");
@@ -495,7 +476,6 @@ pub fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
             .or_else(|| idx.item_extents.keys().next().copied());
         if let Some(pid) = primary_id {
             let mut decoded = decode_avif_item(&idx, pid, bytes)?;
-            // Apply optional auxiliary alpha plane (`auxl` + `auxC` alpha URN).
             if let Some(aux_ids) = idx.auxl_refs.get(&pid) {
                 for &aid in aux_ids {
                     if idx.is_alpha_item(aid) {
@@ -513,7 +493,6 @@ pub fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
                     }
                 }
             }
-            // Apply MIAF / HEIF transforms in standard order: clap -> irot -> imir.
             let xform = idx.transforms_for(pid);
             apply_transforms(decoded, &xform)
         } else if let Some(mdat) = mdat_payload.filter(|m| !m.is_empty()) {
@@ -591,7 +570,6 @@ fn decode_avif_item(
     file: &[u8],
 ) -> Result<DecodedImage, &'static str> {
     if idx.item_types.get(&item_id) == Some(b"grid") {
-        // HEIF ImageGrid box (`version(1) flags(1) rows_minus_one(1) cols_minus_one(1) out_w(2|4) out_h(2|4)`).
         let grid_data = idx
             .item_bytes(item_id, file)
             .or_else(|| idx.idat.clone())
@@ -677,7 +655,6 @@ fn decode_avif_alpha_plane(
         if img.width != target_w || img.height != target_h {
             return Err("alpha grid size mismatch");
         }
-        // Monochrome decoded into BGRA has Y in R/G/B channels.
         return Ok((0..(target_w as usize * target_h as usize))
             .map(|i| img.bgra[i * 4])
             .collect());
@@ -689,7 +666,6 @@ fn decode_avif_alpha_plane(
     if frame.width != target_w || frame.height != target_h {
         return Err("alpha plane size mismatch");
     }
-    // Full-range alpha uses Y directly; limited-range rescales 16..235 -> 0..255.
     if frame.range == ColorRange::Full {
         Ok(frame.y)
     } else {
@@ -702,7 +678,6 @@ fn decode_avif_alpha_plane(
 }
 
 fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedImage {
-    // 1. Clean aperture crop (`clap`).
     if let Some((cw, ch, ho, vo)) = xform.clap
         && cw > 0
         && ch > 0
@@ -727,12 +702,10 @@ fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedIma
         };
     }
 
-    // 2. Rotation (`irot`: angle * 90 deg counter-clockwise).
     let w = img.width as usize;
     let h = img.height as usize;
     img = match xform.irot_ccw_quarters & 3 {
         1 => {
-            // 90 deg CCW: (x, y) -> (y, w - 1 - x), new dims (h, w)
             let mut out = vec![0u8; w * h * 4];
             for y in 0..h {
                 for x in 0..w {
@@ -750,7 +723,6 @@ fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedIma
             }
         }
         2 => {
-            // 180 deg
             let mut out = vec![0u8; w * h * 4];
             for y in 0..h {
                 for x in 0..w {
@@ -766,7 +738,6 @@ fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedIma
             }
         }
         3 => {
-            // 270 deg CCW (90 deg CW): (x, y) -> (h - 1 - y, x), new dims (h, w)
             let mut out = vec![0u8; w * h * 4];
             for y in 0..h {
                 for x in 0..w {
@@ -786,7 +757,6 @@ fn apply_transforms(mut img: DecodedImage, xform: &ItemTransforms) -> DecodedIma
         _ => img,
     };
 
-    // 3. Mirror (`imir`: 0 = vertical flip top<->bottom, 1 = horizontal flip left<->right).
     if let Some(axis) = xform.imir_axis {
         let w = img.width as usize;
         let h = img.height as usize;
@@ -946,7 +916,6 @@ fn parse_iref(payload: &[u8], idx: &mut MetaIndex) {
                         .or_default()
                         .push(to_id as u32);
                 } else if &btype == b"auxl" {
-                    // `auxl` reference points FROM the auxiliary item TO the primary item.
                     idx.auxl_refs
                         .entry(to_id as u32)
                         .or_default()

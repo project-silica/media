@@ -1,9 +1,3 @@
-//! Real upstream Cisco OpenH264 (`openh264 0.9.10`) H.264 video decoder & real-time encoder.
-//!
-//! Handles both Annex-B byte streams (`00 00 00 01` start codes) and MP4/ISOBMFF
-//! `avcC` length-prefixed NAL packets, with display-order B-frame PTS reordering,
-//! full EOS `flush_remaining()` draining, and real-time camera/screen-share encoding.
-
 use media_ring::{MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH};
 use openh264::OpenH264API;
 use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
@@ -12,7 +6,6 @@ use openh264::formats::{YUVSlices, YUVSource};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// One decoded 8-bit YUV420 frame from OpenH264.
 #[derive(Clone, Debug)]
 pub struct H264Frame {
     pub width: u32,
@@ -25,7 +18,6 @@ pub struct H264Frame {
     pub uv_stride: usize,
 }
 
-/// Owned OpenH264 decoder with optional MP4 `avcC` -> Annex-B translator and PTS reorder queue.
 pub struct H264Decoder {
     decoder: Decoder,
     nal_length_size: usize,
@@ -34,9 +26,6 @@ pub struct H264Decoder {
     pts_queue: BinaryHeap<Reverse<u64>>,
 }
 
-/// A decoder that gives a frame out when it is its turn. The default asks for
-/// one after every packet, which takes frames out of the order B frames are
-/// decoded in: most of the stream is then lost.
 fn new_decoder() -> Result<Decoder, &'static str> {
     Decoder::with_api_config(
         OpenH264API::from_source(),
@@ -69,7 +58,6 @@ impl H264Decoder {
         }
     }
 
-    /// Decode one H.264 access unit (either Annex-B or MP4 AVCC) with B-frame PTS reordering.
     pub fn decode_with_pts(
         &mut self,
         packet: &[u8],
@@ -110,7 +98,6 @@ impl H264Decoder {
         extract_yuv(&yuv, out_pts, max_width, max_height).map(Some)
     }
 
-    /// Backwards-compatible decode without explicit PTS.
     pub fn decode(
         &mut self,
         packet: &[u8],
@@ -120,7 +107,6 @@ impl H264Decoder {
         self.decode_with_pts(packet, 0, max_width, max_height)
     }
 
-    /// Drain any buffered tail frames at end-of-stream via `Decoder::flush_remaining()`.
     pub fn drain(
         &mut self,
         max_width: u32,
@@ -199,7 +185,6 @@ fn extract_yuv(
     })
 }
 
-/// Real-time Cisco OpenH264 encoder for WebRTC camera & screen-share transmit.
 pub struct H264Encoder {
     encoder: Encoder,
     width: usize,
@@ -241,7 +226,6 @@ impl H264Encoder {
         })
     }
 
-    /// Encode one 8-bit planar I420 frame into an H.264 Annex-B access unit.
     pub fn encode_i420(
         &mut self,
         y: &[u8],

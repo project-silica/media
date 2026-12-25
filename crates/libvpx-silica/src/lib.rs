@@ -1,40 +1,30 @@
-//! Safe Rust wrapper around real upstream Google `libvpx` (`v1.15.2`) for
-//! multi-threaded, SIMD-accelerated VP8 & VP9 decoding (8/10/12-bit, I420/I422/I444,
-//! full colorimetry, PTS propagation, EOS drain, seek reset) and real-time VP8/VP9 encoding.
-
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 use std::collections::BTreeMap;
 
-/// ABI versions for `libvpx` v1.15.2:
-/// `VPX_IMAGE_ABI_VERSION` = 5, `VPX_CODEC_ABI_VERSION` = 9,
-/// `VPX_TPL_ABI_VERSION` = 4, `VPX_EXT_RATECTRL_ABI_VERSION` = 10.
-const VPX_DECODER_ABI_VERSION: c_int = 12; // 3 + 9
-const VPX_ENCODER_ABI_VERSION: c_int = 37; // 18 + 9 + 10
+const VPX_DECODER_ABI_VERSION: c_int = 12;
+const VPX_ENCODER_ABI_VERSION: c_int = 37;
 
 const VPX_IMG_FMT_PLANAR: u32 = 0x100;
 const VPX_IMG_FMT_UV_FLIP: u32 = 0x200;
 const VPX_IMG_FMT_HIGHBITDEPTH: u32 = 0x800;
 
-const VPX_IMG_FMT_YV12: u32 = VPX_IMG_FMT_PLANAR | VPX_IMG_FMT_UV_FLIP | 1; // 0x301
-const VPX_IMG_FMT_I420: u32 = VPX_IMG_FMT_PLANAR | 2; // 0x102
-const VPX_IMG_FMT_I422: u32 = VPX_IMG_FMT_PLANAR | 5; // 0x105
-const VPX_IMG_FMT_I444: u32 = VPX_IMG_FMT_PLANAR | 6; // 0x106
+const VPX_IMG_FMT_YV12: u32 = VPX_IMG_FMT_PLANAR | VPX_IMG_FMT_UV_FLIP | 1;
+const VPX_IMG_FMT_I420: u32 = VPX_IMG_FMT_PLANAR | 2;
+const VPX_IMG_FMT_I422: u32 = VPX_IMG_FMT_PLANAR | 5;
+const VPX_IMG_FMT_I444: u32 = VPX_IMG_FMT_PLANAR | 6;
 const VPX_IMG_FMT_I42016: u32 = VPX_IMG_FMT_I420 | VPX_IMG_FMT_HIGHBITDEPTH;
 const VPX_IMG_FMT_I42216: u32 = VPX_IMG_FMT_I422 | VPX_IMG_FMT_HIGHBITDEPTH;
 const VPX_IMG_FMT_I44416: u32 = VPX_IMG_FMT_I444 | VPX_IMG_FMT_HIGHBITDEPTH;
 
-// vpx_color_space_t
 const VPX_CS_BT_601: u32 = 1;
 const VPX_CS_BT_709: u32 = 2;
 const VPX_CS_SMPTE_170: u32 = 3;
 const VPX_CS_SMPTE_240: u32 = 4;
 const VPX_CS_BT_2020: u32 = 5;
 
-// vpx_color_range_t
 const VPX_CR_FULL_RANGE: u32 = 1;
 
-// Encoder packet kinds & flags
 const VPX_CODEC_CX_FRAME_PKT: c_int = 0;
 const VPX_EFLAG_FORCE_KF: CLongAbi = 1 << 0;
 const VPX_DL_REALTIME: CLongAbi = 1;
@@ -91,7 +81,6 @@ struct vpx_fixed_buf_t {
     sz: usize,
 }
 
-/// Exact `vpx_codec_enc_cfg_t` layout from `vpx/vpx_encoder.h` (libvpx v1.15.2).
 #[repr(C)]
 struct vpx_codec_enc_cfg_t {
     g_usage: c_uint,
@@ -269,14 +258,12 @@ unsafe extern "C" {
     fn vpx_img_free(img: *mut vpx_image_t);
 }
 
-/// VPx video codec variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VpxCodec {
     Vp8,
     Vp9,
 }
 
-/// Chroma subsampling layout of a decoded VPx frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VpxChroma {
     I420,
@@ -284,7 +271,6 @@ pub enum VpxChroma {
     I444,
 }
 
-/// Color matrix reported by the VPx bitstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VpxColorMatrix {
     Bt601,
@@ -292,8 +278,6 @@ pub enum VpxColorMatrix {
     Bt2020,
 }
 
-/// One decoded 8-bit normalized planar YUV frame copied out of `libvpx`
-/// (supports 8/10/12-bit input and I420/I422/I444 layouts).
 #[derive(Clone, Debug)]
 pub struct VpxFrame {
     pub width: u32,
@@ -309,7 +293,6 @@ pub struct VpxFrame {
     pub uv_stride: usize,
 }
 
-/// Safe owned multi-threaded `libvpx` VP8/VP9 decoder instance.
 pub struct VpxDecoder {
     codec: VpxCodec,
     ctx: Box<vpx_codec_ctx_t>,
@@ -317,7 +300,6 @@ pub struct VpxDecoder {
     next_token: usize,
 }
 
-// SAFETY: `vpx_codec_ctx_t` is exclusively owned by `VpxDecoder` (`&mut self` for decode/drop).
 unsafe impl Send for VpxDecoder {}
 
 impl VpxDecoder {
@@ -363,7 +345,6 @@ impl VpxDecoder {
         })
     }
 
-    /// The size of the picture in `packet` if it is a key frame.
     fn key_frame_size(&self, packet: &[u8]) -> Option<(u32, u32)> {
         let mut info = vpx_codec_stream_info_t {
             sz: core::mem::size_of::<vpx_codec_stream_info_t>() as c_uint,
@@ -381,7 +362,6 @@ impl VpxDecoder {
         (rc == 0 && info.is_kf != 0).then_some((info.w, info.h))
     }
 
-    /// Flush all buffered reference frames on seek by cleanly reinitializing the codec context.
     pub fn reset(&mut self) -> Result<(), i32> {
         let fresh = Self::init_ctx(self.codec)?;
         let mut old = core::mem::replace(&mut self.ctx, fresh);
@@ -392,7 +372,6 @@ impl VpxDecoder {
         Ok(())
     }
 
-    /// Decode one compressed VP8/VP9 packet with codec-propagated `pts_us`.
     pub fn decode_with_pts(
         &mut self,
         packet: &[u8],
@@ -403,8 +382,6 @@ impl VpxDecoder {
         if packet.is_empty() || packet.len() > u32::MAX as usize {
             return Err(-1);
         }
-        // VP8 makes room for what a key frame says it needs before it looks at
-        // more. VP9 is built with a limit.
         if let Some((width, height)) = self.key_frame_size(packet)
             && (width > max_width || height > max_height)
         {
@@ -432,7 +409,6 @@ impl VpxDecoder {
         self.collect_frames(max_width, max_height)
     }
 
-    /// Backwards-compatible decode without explicit PTS.
     pub fn decode(
         &mut self,
         packet: &[u8],
@@ -442,7 +418,6 @@ impl VpxDecoder {
         self.decode_with_pts(packet, 0, max_width, max_height)
     }
 
-    /// Drain any buffered tail frames at end-of-stream.
     pub fn drain(&mut self, max_width: u32, max_height: u32) -> Result<Vec<VpxFrame>, i32> {
         let _ = unsafe { vpx_codec_decode(&mut *self.ctx, ptr::null(), 0, ptr::null_mut(), 0) };
         self.collect_frames(max_width, max_height)
@@ -586,7 +561,6 @@ impl Drop for VpxDecoder {
     }
 }
 
-/// One compressed VP8/VP9 frame produced by [`VpxEncoder`].
 #[derive(Clone, Debug)]
 pub struct VpxEncodedPacket {
     pub data: Vec<u8>,
@@ -594,7 +568,6 @@ pub struct VpxEncodedPacket {
     pub keyframe: bool,
 }
 
-/// Safe real-time `libvpx` VP8/VP9 encoder for WebRTC camera & screen-share transmit.
 pub struct VpxEncoder {
     ctx: Box<vpx_codec_ctx_t>,
     img: Box<vpx_image_t>,
@@ -636,7 +609,7 @@ impl VpxEncoder {
         cfg.g_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4) as c_uint)
             .unwrap_or(2);
-        cfg.g_lag_in_frames = 0; // Real-time zero-lag WebRTC transmit.
+        cfg.g_lag_in_frames = 0;
         cfg.rc_target_bitrate = bitrate_kbps.clamp(64, 50_000);
         cfg.kf_max_dist = (fps * 2).max(30);
 
@@ -671,7 +644,6 @@ impl VpxEncoder {
         })
     }
 
-    /// Encode one 8-bit planar I420 frame into VP8/VP9 compressed packet(s).
     pub fn encode_i420(
         &mut self,
         y: &[u8],
@@ -726,7 +698,6 @@ impl VpxEncoder {
         Ok(self.collect_packets())
     }
 
-    /// Flush any pending encoded packets.
     pub fn flush(&mut self) -> Result<Vec<VpxEncodedPacket>, i32> {
         let rc =
             unsafe { vpx_codec_encode(&mut *self.ctx, ptr::null(), -1, 0, 0, VPX_DL_REALTIME) };

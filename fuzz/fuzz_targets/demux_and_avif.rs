@@ -6,11 +6,8 @@ use media_core::{DecodedOutput, MediaPipeline};
 use media_ring::PixelFmt;
 
 fuzz_target!(|data: &[u8]| {
-    // Fuzz AVIF ISOBMFF box parser + rav1d decode.
     let _ = decode_avif(data);
 
-    // Fuzz container probing (MP4/WebM/Ogg/IVF/Annex-B/FLAC/MP3), bounded
-    // stepping, and going on from elsewhere, also after the end.
     let mut pipe = MediaPipeline::new(PixelFmt::Bgra8888, 1920, 1080);
     if pipe.open_bytes(data.to_vec()).is_ok() {
         let end = pipe.info().duration_us;

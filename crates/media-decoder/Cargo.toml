@@ -7,7 +7,6 @@ description = "Isolated zero-authority Silica media decoder process serving sili
 
 [features]
 default = []
-# Harness-only hook (Move #5): allows media-check to test kernel fault-message delivery and O(1) Untyped reclamation.
 fault-hook = []
 
 [dependencies]
