@@ -24,11 +24,6 @@ symphonia-format-mkv = { path = "patches/symphonia-format-mkv" }
 silica-idl-rt = { path = "../idl/rt" }
 silica-idlc = { path = "../idl/idlc" }
 
-[patch."https://github.com/project-silica/kernel"]
-libsys = { path = "../kernel/libsys" }
-silica-abi = { path = "../kernel/abi" }
-silica-formats = { path = "../kernel/formats" }
-
 [patch."https://github.com/project-silica/system"]
 silica-protocols = { path = "../system/protocols" }
 

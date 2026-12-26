@@ -149,9 +149,6 @@ dependencies = [
 [[package]]
 name = "libvpx-silica"
 version = "0.1.0"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "lock_api"
@@ -405,6 +402,10 @@ name = "silica-idlc"
 version = "0.0.0"
 
 [[package]]
+name = "silica-interfaces"
+version = "0.0.0"
+
+[[package]]
 name = "silica-native"
 version = "0.0.0"
 dependencies = [
@@ -418,6 +419,7 @@ version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
  "silica-idlc",
+ "silica-interfaces",
 ]
 
 [[package]]
@@ -728,15 +730,3 @@ dependencies = [
  "quote",
  "syn",
 ]
-
-[[patch.unused]]
-name = "libsys"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "silica-abi"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "silica-formats"
-version = "0.0.0"

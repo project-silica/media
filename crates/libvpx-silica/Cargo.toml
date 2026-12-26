@@ -5,5 +5,3 @@ edition.workspace = true
 license = "BSD-3-Clause"
 description = "Real upstream Google libvpx (VP8 + VP9 decoder-only) static C build and safe Rust wrapper for host and amd64-projectsilica-silica."
 
-[dependencies]
-libc = "0.2"
