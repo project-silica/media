@@ -311,11 +311,9 @@ mod tests {
     #[test]
     fn a_demuxer_seeks_anywhere_in_an_input_larger_than_the_window() {
         const LEN: u64 = 20 * 1024 * 1024;
-        let mut memory = vec![0u64; 16 * 1024];
-        let (base, size) = (memory.as_mut_ptr().cast::<u8>() as usize, memory.len() * 8);
-        let (base, size) = (base.next_multiple_of(64), size - 64);
-        let writes = unsafe { BitstreamRing::init(base as *mut u8, size) }.unwrap();
-        let reads = Arc::new(unsafe { BitstreamRing::attach(base as *mut u8, size) }.unwrap());
+        let memory = media_ring::test_region(128 * 1024);
+        let writes = BitstreamRing::init(memory).unwrap();
+        let reads = Arc::new(BitstreamRing::attach(memory).unwrap());
         writes.set_input_len(Some(LEN));
         let pipe = StreamPipe::new();
         let asks = Arc::clone(&reads);
@@ -338,7 +336,6 @@ mod tests {
                     writes.set_eos(at == LEN && writes.asked().is_none());
                     pipe.fill(&reads, false);
                 }
-                drop(memory);
             })
         };
 

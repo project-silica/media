@@ -1,6 +1,3 @@
-[build]
-rustc-wrapper = ""
-
 [target.amd64-projectsilica-silica]
 rustflags = []
 

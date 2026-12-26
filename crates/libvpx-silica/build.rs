@@ -198,7 +198,7 @@ fn main() {
             }
         } else {
             let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
-            let ar = env::var("AR").unwrap_or_else(|_| "llvm-ar".to_string());
+            let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
             cfg.env("CC", &cc)
                 .env("AR", &ar)
                 .env("LD", &cc)

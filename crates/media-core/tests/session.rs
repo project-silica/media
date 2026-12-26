@@ -1,5 +1,5 @@
 use media_core::session::Session;
-use media_ring::{AudioRing, BitstreamRing, PixelFmt, VideoPool};
+use media_ring::{AudioRing, BitstreamRing, PixelFmt, VideoPool, test_region};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
@@ -18,20 +18,6 @@ fn generate(name: &str, args: &[&str]) -> Vec<u8> {
     bytes
 }
 
-struct Lent(Vec<u64>);
-
-impl Lent {
-    fn new(bytes: usize) -> Self {
-        Self(vec![0; bytes / 8 + 8])
-    }
-    fn at(&self) -> *mut u8 {
-        (self.0.as_ptr() as usize).next_multiple_of(64) as *mut u8
-    }
-    fn len(&self) -> usize {
-        self.0.len() * 8 - 64
-    }
-}
-
 struct Client {
     input: Vec<u8>,
     at: usize,
@@ -41,7 +27,6 @@ struct Client {
     pool: VideoPool,
     audio: AudioRing,
     woken: Receiver<()>,
-    _memory: [Lent; 3],
 }
 
 #[derive(Default)]
@@ -53,20 +38,13 @@ struct Heard {
 
 impl Client {
     fn new(input: Vec<u8>) -> Self {
-        let memory = [Lent::new(1 << 17), Lent::new(1 << 22), Lent::new(1 << 16)];
-        let [r, v, a] = &memory;
-        let (ring, theirs) = unsafe {
-            let ring = BitstreamRing::init(r.at(), r.len()).unwrap();
-            (ring, BitstreamRing::attach(r.at(), r.len()).unwrap())
-        };
-        let (pool, pool2) = unsafe {
-            let pool = VideoPool::init(v.at(), v.len(), PixelFmt::Bgra8888).unwrap();
-            (pool, VideoPool::attach(v.at(), v.len()).unwrap())
-        };
-        let (audio, audio2) = unsafe {
-            let audio = AudioRing::init(a.at(), a.len()).unwrap();
-            (audio, AudioRing::attach(a.at(), a.len()).unwrap())
-        };
+        let [r, v, a] = [1 << 17, 1 << 22, 1 << 16].map(test_region);
+        let ring = BitstreamRing::init(r).unwrap();
+        let theirs = BitstreamRing::attach(r).unwrap();
+        let pool = VideoPool::init(v, PixelFmt::Bgra8888).unwrap();
+        let pool2 = VideoPool::attach(v).unwrap();
+        let audio = AudioRing::init(a).unwrap();
+        let audio2 = AudioRing::attach(a).unwrap();
         ring.set_input_len(Some(input.len() as u64));
         let (tell, woken) = channel();
         let session = Session::new(
@@ -90,7 +68,6 @@ impl Client {
             pool,
             audio,
             woken,
-            _memory: memory,
         }
     }
 
