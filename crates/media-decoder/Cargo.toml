@@ -12,6 +12,11 @@ fault-hook = []
 [dependencies]
 media-core = { path = "../media-core" }
 media-ring = { path = "../media-ring" }
-silica-idl-rt = { path = "../../../idl/rt" }
 silica-native = { path = "../../../system/native" }
 silica-protocols = { path = "../../../system/protocols" }
+
+[package.metadata.silica]
+targets = ["amd64-projectsilica-silica"]
+
+[lints]
+workspace = true

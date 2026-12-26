@@ -1,4 +1,6 @@
-#![allow(unexpected_cfgs)]
+#[cfg(feature = "fault-hook")]
+mod fault;
+
 use media_core::session::Session;
 use media_core::{AudioKind, DiscoveredStream, VideoKind};
 use media_ring::{
@@ -159,13 +161,9 @@ impl Server<CapHandle> for MediaServer {
         let bitstream_mem = map(bitstream_ring)?;
         let video_mem = map(video_pool)?;
         let audio_mem = map(audio_ring)?;
-        let ring =
-            unsafe { BitstreamRing::attach(bitstream_mem.as_mut_ptr(), bitstream_mem.len()) }
-                .ok_or(Error::BadMemory)?;
-        let pool = unsafe { VideoPool::attach(video_mem.as_mut_ptr(), video_mem.len()) }
-            .ok_or(Error::BadMemory)?;
-        let audio = unsafe { AudioRing::attach(audio_mem.as_mut_ptr(), audio_mem.len()) }
-            .ok_or(Error::BadMemory)?;
+        let ring = BitstreamRing::attach(bitstream_mem.region()).ok_or(Error::BadMemory)?;
+        let pool = VideoPool::attach(video_mem.region()).ok_or(Error::BadMemory)?;
+        let audio = AudioRing::attach(audio_mem.region()).ok_or(Error::BadMemory)?;
 
         let wake_slot = wake.slot();
         let session = Session::new(
@@ -199,7 +197,7 @@ impl Server<CapHandle> for MediaServer {
     fn push_data(&mut self, _bytes_written: u32, eos: bool) -> Result<PushDataReply, Error> {
         #[cfg(feature = "fault-hook")]
         if _bytes_written == 0xDEAD_BEEF {
-            unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
+            fault::now();
         }
         self.with(|active| {
             let buffered = active.session.client_moved(eos);
@@ -255,8 +253,7 @@ impl Server<CapHandle> for MediaServer {
         let pixel_format = from_idl_pixel_fmt(pixel_format)?;
         self.with(|active| {
             let video_mem = map(video_pool)?;
-            let pool = unsafe { VideoPool::attach(video_mem.as_mut_ptr(), video_mem.len()) }
-                .ok_or(Error::BadMemory)?;
+            let pool = VideoPool::attach(video_mem.region()).ok_or(Error::BadMemory)?;
             active
                 .session
                 .reconfigure(pool, pixel_format, (max_width, max_height));

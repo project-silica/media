@@ -7,3 +7,6 @@ description = "Safe Rust wrapper around real upstream Xiph libopus 1.5.2 (Opus e
 
 [dependencies]
 audiopus_sys = { version = "0.2.2", default-features = false, features = ["static"] }
+
+[lints]
+workspace = true

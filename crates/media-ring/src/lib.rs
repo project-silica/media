@@ -1,7 +1,8 @@
 mod stretch;
 pub use stretch::TimeStretch;
 
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{Ordering, fence};
+pub use silica_native::Mmio;
 
 pub const MAX_VIDEO_WIDTH: u32 = 3840;
 pub const MAX_VIDEO_HEIGHT: u32 = 2160;
@@ -10,6 +11,8 @@ pub const OUTPUT_CHANNELS: u32 = 2;
 pub const MIN_RING_BYTES: usize = 64 * 1024;
 pub const VIDEO_POOL_SLOTS: usize = 3;
 pub const MIN_VIDEO_POOL_SLOTS: usize = 2;
+pub const MAX_VIDEO_POOL_SLOTS: usize = 8;
+const MIN_VIDEO_POOL_BYTES: usize = 4096;
 
 const BITSTREAM_MAGIC: u32 = u32::from_le_bytes(*b"SMBS");
 const VIDEO_POOL_MAGIC: u32 = u32::from_le_bytes(*b"SMVP");
@@ -71,80 +74,76 @@ pub enum ColorRange {
     Full,
 }
 
-#[repr(C, align(64))]
-pub struct BitstreamHeader {
-    pub magic: AtomicU32,
-    pub version: AtomicU32,
-    pub capacity: AtomicU32,
-    pub eos: AtomicU32,
-    pub write_pos: AtomicU64,
-    pub read_pos: AtomicU64,
-    pub generation: AtomicU64,
-    pub want_offset: AtomicU64,
-    pub asked: AtomicU64,
-    pub input_len: AtomicU64,
-}
-
-const _: () = assert!(core::mem::size_of::<BitstreamHeader>() == 64);
+const HEADER_BYTES: usize = 64;
+const ALIGN: usize = 64;
 
 pub const UNKNOWN_LENGTH: u64 = u64::MAX;
 
+mod bitstream {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const CAPACITY: usize = 8;
+    pub const EOS: usize = 12;
+    pub const WRITE_POS: usize = 16;
+    pub const READ_POS: usize = 24;
+    pub const GENERATION: usize = 32;
+    pub const WANT_OFFSET: usize = 40;
+    pub const ASKED: usize = 48;
+    pub const INPUT_LEN: usize = 56;
+}
+
+fn holds(region: &Mmio, least: usize) -> bool {
+    region.len() >= least && region.addr() != 0 && region.addr().is_multiple_of(ALIGN)
+}
+
+fn split(at: u64, capacity: usize, n: usize) -> (usize, usize) {
+    let start = (at % capacity as u64) as usize;
+    (start, n.min(capacity - start))
+}
+
+#[cfg(not(target_os = "silica"))]
+#[doc(hidden)]
+pub fn test_region(len: usize) -> Mmio {
+    let all = Mmio::test_region(len + ALIGN);
+    let start = all.addr().wrapping_neg() % ALIGN;
+    all.part(start, len).unwrap_or(all)
+}
+
 pub struct BitstreamRing {
-    base: *mut u8,
-    total_len: usize,
+    region: Mmio,
     capacity: usize,
 }
 
-unsafe impl Send for BitstreamRing {}
-unsafe impl Sync for BitstreamRing {}
-
 impl BitstreamRing {
-    pub unsafe fn init(base: *mut u8, len: usize) -> Option<Self> {
-        if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
+    pub fn init(region: Mmio) -> Option<Self> {
+        use bitstream::*;
+        if !holds(&region, MIN_RING_BYTES) {
             return None;
         }
-        let capacity = (len - 64).min(u32::MAX as usize);
-        let hdr = unsafe { &*(base as *const BitstreamHeader) };
-        hdr.magic.store(BITSTREAM_MAGIC, Ordering::Relaxed);
-        hdr.version.store(RING_VERSION, Ordering::Relaxed);
-        hdr.capacity.store(capacity as u32, Ordering::Relaxed);
-        hdr.eos.store(0, Ordering::Relaxed);
-        hdr.write_pos.store(0, Ordering::Relaxed);
-        hdr.read_pos.store(0, Ordering::Relaxed);
-        hdr.want_offset.store(0, Ordering::Relaxed);
-        hdr.asked.store(0, Ordering::Relaxed);
-        hdr.input_len.store(UNKNOWN_LENGTH, Ordering::Relaxed);
-        hdr.generation.store(0, Ordering::Release);
-        Some(Self {
-            base,
-            total_len: len,
-            capacity,
-        })
+        let capacity = (region.len() - HEADER_BYTES).min(u32::MAX as usize);
+        region.write32(MAGIC, BITSTREAM_MAGIC);
+        region.write32(VERSION, RING_VERSION);
+        region.write32(CAPACITY, capacity as u32);
+        region.write32(EOS, 0);
+        for word in [WRITE_POS, READ_POS, WANT_OFFSET, ASKED] {
+            region.write64(word, 0);
+        }
+        region.write64(INPUT_LEN, UNKNOWN_LENGTH);
+        region.store_release64(GENERATION, 0);
+        Some(Self { region, capacity })
     }
 
-    pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
-        if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
-            return None;
-        }
-        let hdr = unsafe { &*(base as *const BitstreamHeader) };
-        if hdr.magic.load(Ordering::Acquire) != BITSTREAM_MAGIC
-            || hdr.version.load(Ordering::Acquire) != RING_VERSION
+    pub fn attach(region: Mmio) -> Option<Self> {
+        use bitstream::*;
+        if !holds(&region, MIN_RING_BYTES)
+            || region.load_acquire32(MAGIC) != BITSTREAM_MAGIC
+            || region.load_acquire32(VERSION) != RING_VERSION
         {
             return None;
         }
-        let cap = hdr.capacity.load(Ordering::Acquire) as usize;
-        if cap == 0 || cap > len - 64 {
-            return None;
-        }
-        Some(Self {
-            base,
-            total_len: len,
-            capacity: cap,
-        })
-    }
-
-    fn header(&self) -> &BitstreamHeader {
-        unsafe { &*(self.base as *const BitstreamHeader) }
+        let capacity = region.load_acquire32(CAPACITY) as usize;
+        let fits = capacity != 0 && capacity <= region.len() - HEADER_BYTES;
+        fits.then_some(Self { region, capacity })
     }
 
     pub fn capacity(&self) -> usize {
@@ -152,14 +151,17 @@ impl BitstreamRing {
     }
 
     pub fn total_len(&self) -> usize {
-        self.total_len
+        self.region.len()
+    }
+
+    fn between(&self, written: u64, read: u64) -> usize {
+        written.saturating_sub(read).min(self.capacity as u64) as usize
     }
 
     pub fn readable(&self) -> usize {
-        let hdr = self.header();
-        let w = hdr.write_pos.load(Ordering::Acquire);
-        let r = hdr.read_pos.load(Ordering::Acquire);
-        w.saturating_sub(r).min(self.capacity as u64) as usize
+        let written = self.region.load_acquire64(bitstream::WRITE_POS);
+        let read = self.region.load_acquire64(bitstream::READ_POS);
+        self.between(written, read)
     }
 
     pub fn writable(&self) -> usize {
@@ -167,128 +169,102 @@ impl BitstreamRing {
     }
 
     pub fn write(&self, src: &[u8]) -> usize {
-        let hdr = self.header();
-        let w = hdr.write_pos.load(Ordering::Relaxed);
-        let r = hdr.read_pos.load(Ordering::Acquire);
-        let used = w.saturating_sub(r).min(self.capacity as u64) as usize;
-        let free = self.capacity.saturating_sub(used);
-        let n = src.len().min(free);
+        let written = self.region.read64(bitstream::WRITE_POS);
+        let read = self.region.load_acquire64(bitstream::READ_POS);
+        let n = src.len().min(self.capacity - self.between(written, read));
         if n == 0 {
             return 0;
         }
-        let off = (w as usize) % self.capacity;
-        let first = n.min(self.capacity - off);
-        unsafe {
-            volatile_copy_to(self.base.add(64 + off), &src[..first]);
-            if n > first {
-                volatile_copy_to(self.base.add(64), &src[first..n]);
-            }
-        }
-        hdr.write_pos
-            .store(w.wrapping_add(n as u64), Ordering::Release);
+        let (start, first) = split(written, self.capacity, n);
+        self.region.write_bytes(HEADER_BYTES + start, &src[..first]);
+        self.region.write_bytes(HEADER_BYTES, &src[first..n]);
+        self.region
+            .store_release64(bitstream::WRITE_POS, written.wrapping_add(n as u64));
         n
     }
 
     pub fn set_eos(&self, eos: bool) {
-        self.header().eos.store(u32::from(eos), Ordering::Release);
+        self.region.store_release32(bitstream::EOS, u32::from(eos));
     }
 
     pub fn is_eos(&self) -> bool {
-        self.answered() && self.header().eos.load(Ordering::Acquire) != 0
+        self.answered() && self.region.load_acquire32(bitstream::EOS) != 0
     }
 
     pub fn read(&self, dst: &mut [u8]) -> usize {
         if !self.answered() {
             return 0;
         }
-        let hdr = self.header();
-        let w = hdr.write_pos.load(Ordering::Acquire);
-        let r = hdr.read_pos.load(Ordering::Relaxed);
-        let avail = w.saturating_sub(r).min(self.capacity as u64) as usize;
-        let n = dst.len().min(avail);
+        let written = self.region.load_acquire64(bitstream::WRITE_POS);
+        let read = self.region.read64(bitstream::READ_POS);
+        let n = dst.len().min(self.between(written, read));
         if n == 0 {
             return 0;
         }
-        let off = (r as usize) % self.capacity;
-        let first = n.min(self.capacity - off);
-        unsafe {
-            volatile_copy_from(&mut dst[..first], self.base.add(64 + off));
-            if n > first {
-                volatile_copy_from(&mut dst[first..n], self.base.add(64));
-            }
-        }
-        hdr.read_pos
-            .store(r.wrapping_add(n as u64), Ordering::Release);
+        let (start, first) = split(read, self.capacity, n);
+        self.region
+            .read_bytes(HEADER_BYTES + start, &mut dst[..first]);
+        self.region.read_bytes(HEADER_BYTES, &mut dst[first..n]);
+        self.region
+            .store_release64(bitstream::READ_POS, read.wrapping_add(n as u64));
         n
     }
 
     pub fn ask(&self, offset: u64) {
-        let hdr = self.header();
-        hdr.want_offset.store(offset, Ordering::Relaxed);
-        hdr.asked.fetch_add(1, Ordering::Release);
+        self.region.store_release64(bitstream::WANT_OFFSET, offset);
+        let asked = self.region.read64(bitstream::ASKED);
+        self.region
+            .store_release64(bitstream::ASKED, asked.wrapping_add(1));
     }
 
     pub fn asked(&self) -> Option<(u64, u64)> {
-        let hdr = self.header();
-        let asked = hdr.asked.load(Ordering::Acquire);
-        (asked != hdr.generation.load(Ordering::Relaxed))
-            .then(|| (asked, hdr.want_offset.load(Ordering::Relaxed)))
+        let asked = self.region.load_acquire64(bitstream::ASKED);
+        (asked != self.region.read64(bitstream::GENERATION))
+            .then(|| (asked, self.region.load_acquire64(bitstream::WANT_OFFSET)))
     }
 
     pub fn restart(&self, asked: u64) {
-        let hdr = self.header();
-        hdr.write_pos.store(0, Ordering::Relaxed);
-        hdr.read_pos.store(0, Ordering::Relaxed);
-        hdr.eos.store(0, Ordering::Relaxed);
-        hdr.generation.store(asked, Ordering::Release);
+        self.region.store_release64(bitstream::WRITE_POS, 0);
+        self.region.store_release64(bitstream::READ_POS, 0);
+        self.region.store_release32(bitstream::EOS, 0);
+        self.region.store_release64(bitstream::GENERATION, asked);
     }
 
     pub fn answered(&self) -> bool {
-        let hdr = self.header();
-        hdr.generation.load(Ordering::Acquire) == hdr.asked.load(Ordering::Relaxed)
+        self.region.load_acquire64(bitstream::GENERATION) == self.region.read64(bitstream::ASKED)
     }
 
     pub fn set_input_len(&self, len: Option<u64>) {
-        self.header()
-            .input_len
-            .store(len.unwrap_or(UNKNOWN_LENGTH), Ordering::Release);
+        self.region
+            .store_release64(bitstream::INPUT_LEN, len.unwrap_or(UNKNOWN_LENGTH));
     }
 
     pub fn input_len(&self) -> Option<u64> {
-        let len = self.header().input_len.load(Ordering::Acquire);
+        let len = self.region.load_acquire64(bitstream::INPUT_LEN);
         (len != UNKNOWN_LENGTH).then_some(len)
     }
 }
 
-#[repr(C, align(64))]
-pub struct VideoPoolHeader {
-    pub magic: AtomicU32,
-    pub version: AtomicU32,
-    pub slot_count: AtomicU32,
-    pub slot_bytes: AtomicU32,
-    pub pixel_format: AtomicU32,
-    pub _pad: u32,
-    pub published_seq: AtomicU64,
-    pub consumed_seq: AtomicU64,
-    pub _reserved: [u64; 3],
+mod pool {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const SLOT_COUNT: usize = 8;
+    pub const SLOT_BYTES: usize = 12;
+    pub const PIXEL_FORMAT: usize = 16;
+    pub const PUBLISHED_SEQ: usize = 24;
+    pub const CONSUMED_SEQ: usize = 32;
 }
 
-#[repr(C, align(64))]
-pub struct VideoSlotHeader {
-    pub seq: AtomicU64,
-    pub pts_us: AtomicU64,
-    pub width: AtomicU32,
-    pub height: AtomicU32,
-    pub stride: AtomicU32,
-    pub pixel_format: AtomicU32,
-    pub data_len: AtomicU32,
-    pub _pad: u32,
-    pub seqlock: AtomicU64,
-    pub _reserved: [u64; 2],
+mod slot {
+    pub const SEQ: usize = 0;
+    pub const PTS_US: usize = 8;
+    pub const WIDTH: usize = 16;
+    pub const HEIGHT: usize = 20;
+    pub const STRIDE: usize = 24;
+    pub const PIXEL_FORMAT: usize = 28;
+    pub const DATA_LEN: usize = 32;
+    pub const SEQLOCK: usize = 40;
 }
-
-const _: () = assert!(core::mem::size_of::<VideoPoolHeader>() == 64);
-const _: () = assert!(core::mem::size_of::<VideoSlotHeader>() == 64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoFrameMeta {
@@ -302,15 +278,11 @@ pub struct VideoFrameMeta {
 }
 
 pub struct VideoPool {
-    base: *mut u8,
-    total_len: usize,
+    region: Mmio,
     slot_count: usize,
     slot_bytes: usize,
     pixel_format: PixelFmt,
 }
-
-unsafe impl Send for VideoPool {}
-unsafe impl Sync for VideoPool {}
 
 impl VideoPool {
     pub fn required_bytes(
@@ -327,12 +299,12 @@ impl VideoPool {
         max_height: u32,
         slots: usize,
     ) -> Option<usize> {
-        if !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slots) {
+        if !(MIN_VIDEO_POOL_SLOTS..=MAX_VIDEO_POOL_SLOTS).contains(&slots) {
             return None;
         }
         let payload = pixel_format.frame_bytes(max_width, max_height)?;
-        let slot = (64usize.checked_add(payload)?).next_multiple_of(64);
-        64usize.checked_add(slot.checked_mul(slots)?)
+        let slot = HEADER_BYTES.checked_add(payload)?.next_multiple_of(ALIGN);
+        HEADER_BYTES.checked_add(slot.checked_mul(slots)?)
     }
 
     pub fn required_frame_bits(
@@ -346,98 +318,78 @@ impl VideoPool {
         Some(bits.max(12))
     }
 
-    pub unsafe fn init(base: *mut u8, len: usize, pixel_format: PixelFmt) -> Option<Self> {
-        unsafe { Self::init_with_slots(base, len, pixel_format, VIDEO_POOL_SLOTS) }
+    pub fn init(region: Mmio, pixel_format: PixelFmt) -> Option<Self> {
+        Self::init_with_slots(region, pixel_format, VIDEO_POOL_SLOTS)
     }
 
-    pub unsafe fn init_with_slots(
-        base: *mut u8,
-        len: usize,
+    pub fn init_with_slots(
+        region: Mmio,
         pixel_format: PixelFmt,
         slot_count: usize,
     ) -> Option<Self> {
-        if base.is_null()
-            || len < 4096
-            || !(base as usize).is_multiple_of(64)
-            || !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slot_count)
+        if !holds(&region, MIN_VIDEO_POOL_BYTES)
+            || !(MIN_VIDEO_POOL_SLOTS..=MAX_VIDEO_POOL_SLOTS).contains(&slot_count)
         {
             return None;
         }
-        let slot_bytes = ((len - 64) / slot_count) & !63;
-        if slot_bytes <= 64 {
+        let slot_bytes = ((region.len() - HEADER_BYTES) / slot_count).min(u32::MAX as usize);
+        let slot_bytes = slot_bytes & !(ALIGN - 1);
+        if slot_bytes <= HEADER_BYTES {
             return None;
         }
-        let hdr = unsafe { &*(base as *const VideoPoolHeader) };
-        hdr.magic.store(VIDEO_POOL_MAGIC, Ordering::Relaxed);
-        hdr.version.store(RING_VERSION, Ordering::Relaxed);
-        hdr.slot_count.store(slot_count as u32, Ordering::Relaxed);
-        hdr.slot_bytes.store(slot_bytes as u32, Ordering::Relaxed);
-        hdr.pixel_format
-            .store(pixel_format as u32, Ordering::Relaxed);
-        hdr.published_seq.store(0, Ordering::Relaxed);
-        hdr.consumed_seq.store(0, Ordering::Release);
-        for s in 0..slot_count {
-            let sh = unsafe { &*(base.add(64 + s * slot_bytes) as *const VideoSlotHeader) };
-            sh.seq.store(0, Ordering::Relaxed);
-            sh.pts_us.store(0, Ordering::Relaxed);
-            sh.width.store(0, Ordering::Relaxed);
-            sh.height.store(0, Ordering::Relaxed);
-            sh.stride.store(0, Ordering::Relaxed);
-            sh.pixel_format
-                .store(pixel_format as u32, Ordering::Relaxed);
-            sh.data_len.store(0, Ordering::Relaxed);
-            sh.seqlock.store(0, Ordering::Release);
+        let pool = Self {
+            region,
+            slot_count,
+            slot_bytes,
+            pixel_format,
+        };
+        for index in 0..slot_count {
+            let at = pool.slot(index);
+            region.write64(at + slot::SEQ, 0);
+            region.write64(at + slot::PTS_US, 0);
+            for word in [slot::WIDTH, slot::HEIGHT, slot::STRIDE, slot::DATA_LEN] {
+                region.write32(at + word, 0);
+            }
+            region.write32(at + slot::PIXEL_FORMAT, pixel_format as u32);
+            region.write64(at + slot::SEQLOCK, 0);
+        }
+        region.write32(pool::MAGIC, VIDEO_POOL_MAGIC);
+        region.write32(pool::VERSION, RING_VERSION);
+        region.write32(pool::SLOT_COUNT, slot_count as u32);
+        region.write32(pool::SLOT_BYTES, slot_bytes as u32);
+        region.write32(pool::PIXEL_FORMAT, pixel_format as u32);
+        region.write64(pool::PUBLISHED_SEQ, 0);
+        region.store_release64(pool::CONSUMED_SEQ, 0);
+        Some(pool)
+    }
+
+    pub fn attach(region: Mmio) -> Option<Self> {
+        if !holds(&region, MIN_VIDEO_POOL_BYTES)
+            || region.load_acquire32(pool::MAGIC) != VIDEO_POOL_MAGIC
+            || region.load_acquire32(pool::VERSION) != RING_VERSION
+        {
+            return None;
+        }
+        let slot_count = region.load_acquire32(pool::SLOT_COUNT) as usize;
+        let slot_bytes = region.load_acquire32(pool::SLOT_BYTES) as usize;
+        let pixel_format = PixelFmt::from_u32(region.load_acquire32(pool::PIXEL_FORMAT))?;
+        if !(MIN_VIDEO_POOL_SLOTS..=MAX_VIDEO_POOL_SLOTS).contains(&slot_count)
+            || slot_bytes <= HEADER_BYTES
+            || !slot_bytes.is_multiple_of(ALIGN)
+            || HEADER_BYTES.checked_add(slot_bytes.checked_mul(slot_count)?)? > region.len()
+        {
+            return None;
         }
         Some(Self {
-            base,
-            total_len: len,
+            region,
             slot_count,
             slot_bytes,
             pixel_format,
         })
     }
 
-    pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
-        if base.is_null() || len < 4096 || !(base as usize).is_multiple_of(64) {
-            return None;
-        }
-        let hdr = unsafe { &*(base as *const VideoPoolHeader) };
-        if hdr.magic.load(Ordering::Acquire) != VIDEO_POOL_MAGIC
-            || hdr.version.load(Ordering::Acquire) != RING_VERSION
-        {
-            return None;
-        }
-        let slots = hdr.slot_count.load(Ordering::Acquire) as usize;
-        let slot_bytes = hdr.slot_bytes.load(Ordering::Acquire) as usize;
-        let pixel_format = PixelFmt::from_u32(hdr.pixel_format.load(Ordering::Acquire))?;
-        if !(MIN_VIDEO_POOL_SLOTS..=8).contains(&slots)
-            || slot_bytes <= 64
-            || !slot_bytes.is_multiple_of(64)
-        {
-            return None;
-        }
-        if 64usize.checked_add(slot_bytes.checked_mul(slots)?)? > len {
-            return None;
-        }
-        Some(Self {
-            base,
-            total_len: len,
-            slot_count: slots,
-            slot_bytes,
-            pixel_format,
-        })
-    }
-
-    fn header(&self) -> &VideoPoolHeader {
-        unsafe { &*(self.base as *const VideoPoolHeader) }
-    }
-
-    fn slot_header(&self, idx: usize) -> &VideoSlotHeader {
-        unsafe { &*(self.base.add(64 + idx * self.slot_bytes) as *const VideoSlotHeader) }
-    }
-
-    fn slot_payload_ptr(&self, idx: usize) -> *mut u8 {
-        unsafe { self.base.add(64 + idx * self.slot_bytes + 64) }
+    fn slot(&self, index: usize) -> usize {
+        HEADER_BYTES + index * self.slot_bytes
     }
 
     pub fn slot_count(&self) -> usize {
@@ -445,7 +397,7 @@ impl VideoPool {
     }
 
     pub fn max_payload_bytes(&self) -> usize {
-        self.slot_bytes - 64
+        self.slot_bytes - HEADER_BYTES
     }
 
     pub fn pixel_format(&self) -> PixelFmt {
@@ -453,7 +405,7 @@ impl VideoPool {
     }
 
     pub fn total_len(&self) -> usize {
-        self.total_len
+        self.region.len()
     }
 
     pub fn publish_frame(
@@ -468,59 +420,49 @@ impl VideoPool {
         if pixels.len() > self.max_payload_bytes() {
             return None;
         }
-        let hdr = self.header();
-        let next_seq = hdr.published_seq.load(Ordering::Relaxed).wrapping_add(1);
-        let slot_idx = ((next_seq - 1) as usize) % self.slot_count;
-        let sh = self.slot_header(slot_idx);
+        let region = &self.region;
+        let next_seq = region.read64(pool::PUBLISHED_SEQ).wrapping_add(1);
+        let at = self.slot(self.slot_of(next_seq));
 
-        let cur_sl = sh.seqlock.load(Ordering::Relaxed);
-        let odd = (cur_sl | 1).wrapping_add(if cur_sl & 1 == 1 { 2 } else { 0 });
-        sh.seqlock.store(odd, Ordering::Release);
+        let before = region.read64(at + slot::SEQLOCK);
+        let odd = (before | 1).wrapping_add(if before & 1 == 1 { 2 } else { 0 });
+        region.store_release64(at + slot::SEQLOCK, odd);
         fence(Ordering::Release);
 
-        unsafe {
-            volatile_copy_to(self.slot_payload_ptr(slot_idx), pixels);
-        }
-        sh.pts_us.store(pts_us, Ordering::Relaxed);
-        sh.width.store(width, Ordering::Relaxed);
-        sh.height.store(height, Ordering::Relaxed);
-        sh.stride.store(stride, Ordering::Relaxed);
-        sh.pixel_format
-            .store(pixel_format as u32, Ordering::Relaxed);
-        sh.data_len.store(pixels.len() as u32, Ordering::Relaxed);
-        sh.seq.store(next_seq, Ordering::Relaxed);
+        region.write_bytes(at + HEADER_BYTES, pixels);
+        region.write64(at + slot::PTS_US, pts_us);
+        region.write32(at + slot::WIDTH, width);
+        region.write32(at + slot::HEIGHT, height);
+        region.write32(at + slot::STRIDE, stride);
+        region.write32(at + slot::PIXEL_FORMAT, pixel_format as u32);
+        region.write32(at + slot::DATA_LEN, pixels.len() as u32);
+        region.write64(at + slot::SEQ, next_seq);
 
-        sh.seqlock.store(odd.wrapping_add(1), Ordering::Release);
-        hdr.published_seq.store(next_seq, Ordering::Release);
+        region.store_release64(at + slot::SEQLOCK, odd.wrapping_add(1));
+        region.store_release64(pool::PUBLISHED_SEQ, next_seq);
         Some(next_seq)
     }
 
     pub fn has_room(&self) -> bool {
-        let hdr = self.header();
-        let published = hdr.published_seq.load(Ordering::Relaxed);
-        let consumed = hdr.consumed_seq.load(Ordering::Acquire);
+        let published = self.region.read64(pool::PUBLISHED_SEQ);
+        let consumed = self.region.load_acquire64(pool::CONSUMED_SEQ);
         published.saturating_sub(consumed) < self.slot_count as u64
     }
 
     pub fn discard_unread(&self) {
-        let hdr = self.header();
-        hdr.consumed_seq
-            .store(hdr.published_seq.load(Ordering::Relaxed), Ordering::Release);
+        let published = self.region.read64(pool::PUBLISHED_SEQ);
+        self.region.store_release64(pool::CONSUMED_SEQ, published);
     }
 
     pub fn next_pts_us(&self) -> Option<u64> {
-        let seq = self.next_seq()?;
-        Some(
-            self.slot_header(self.slot_of(seq))
-                .pts_us
-                .load(Ordering::Acquire),
-        )
+        let at = self.slot(self.slot_of(self.next_seq()?));
+        Some(self.region.load_acquire64(at + slot::PTS_US))
     }
 
     fn next_seq(&self) -> Option<u64> {
-        let hdr = self.header();
-        let consumed = hdr.consumed_seq.load(Ordering::Relaxed);
-        (hdr.published_seq.load(Ordering::Acquire) > consumed).then(|| consumed.wrapping_add(1))
+        let consumed = self.region.read64(pool::CONSUMED_SEQ);
+        (self.region.load_acquire64(pool::PUBLISHED_SEQ) > consumed)
+            .then(|| consumed.wrapping_add(1))
     }
 
     fn slot_of(&self, seq: u64) -> usize {
@@ -528,27 +470,26 @@ impl VideoPool {
     }
 
     pub fn take_next(&self, dst: &mut Vec<u8>) -> Option<VideoFrameMeta> {
+        let region = &self.region;
         let seq = self.next_seq()?;
-        let slot_idx = self.slot_of(seq);
-        let sh = self.slot_header(slot_idx);
-        let before = sh.seqlock.load(Ordering::Acquire);
-        let data_len = (sh.data_len.load(Ordering::Acquire) as usize).min(self.max_payload_bytes());
-        let pixel_format = PixelFmt::from_u32(sh.pixel_format.load(Ordering::Acquire));
+        let at = self.slot(self.slot_of(seq));
+        let before = region.load_acquire64(at + slot::SEQLOCK);
+        let data_len = region.read32(at + slot::DATA_LEN) as usize;
+        let data_len = data_len.min(self.max_payload_bytes());
+        let pixel_format = PixelFmt::from_u32(region.read32(at + slot::PIXEL_FORMAT));
         let (width, height) = (
-            sh.width.load(Ordering::Acquire),
-            sh.height.load(Ordering::Acquire),
+            region.read32(at + slot::WIDTH),
+            region.read32(at + slot::HEIGHT),
         );
         let (pts_us, stride) = (
-            sh.pts_us.load(Ordering::Acquire),
-            sh.stride.load(Ordering::Acquire),
+            region.read64(at + slot::PTS_US),
+            region.read32(at + slot::STRIDE),
         );
         dst.resize(data_len, 0);
-        unsafe {
-            volatile_copy_from(dst, self.slot_payload_ptr(slot_idx));
-        }
+        region.read_bytes(at + HEADER_BYTES, dst);
         fence(Ordering::Acquire);
-        let whole = before & 1 == 0 && sh.seqlock.load(Ordering::Acquire) == before;
-        self.header().consumed_seq.store(seq, Ordering::Release);
+        let whole = before & 1 == 0 && region.load_acquire64(at + slot::SEQLOCK) == before;
+        region.store_release64(pool::CONSUMED_SEQ, seq);
         let pixel_format = pixel_format?;
         let fits = pixel_format.frame_bytes(width, height) == Some(data_len);
         (whole && fits).then_some(VideoFrameMeta {
@@ -563,84 +504,73 @@ impl VideoPool {
     }
 }
 
-#[repr(C, align(64))]
-pub struct AudioRingHeader {
-    pub magic: AtomicU32,
-    pub version: AtomicU32,
-    pub sample_rate_hz: AtomicU32,
-    pub channels: AtomicU32,
-    pub capacity_frames: AtomicU32,
-    pub _pad: u32,
-    pub write_frame: AtomicU64,
-    pub read_frame: AtomicU64,
-    pub origin_us: AtomicI64,
-    pub _reserved: [u64; 2],
+mod audio {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const SAMPLE_RATE_HZ: usize = 8;
+    pub const CHANNELS: usize = 12;
+    pub const CAPACITY_FRAMES: usize = 16;
+    pub const WRITE_FRAME: usize = 24;
+    pub const READ_FRAME: usize = 32;
+    pub const ORIGIN_US: usize = 40;
 }
-
-const _: () = assert!(core::mem::size_of::<AudioRingHeader>() == 64);
 
 pub struct AudioRing {
-    base: *mut u8,
+    region: Mmio,
     capacity_frames: usize,
 }
-
-unsafe impl Send for AudioRing {}
-unsafe impl Sync for AudioRing {}
 
 impl AudioRing {
     const FRAME_BYTES: usize = 4;
 
-    pub unsafe fn init(base: *mut u8, len: usize) -> Option<Self> {
-        if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
+    pub fn init(region: Mmio) -> Option<Self> {
+        use audio::*;
+        if !holds(&region, MIN_RING_BYTES) {
             return None;
         }
-        let capacity_frames = ((len - 64) / Self::FRAME_BYTES).min(u32::MAX as usize);
-        let hdr = unsafe { &*(base as *const AudioRingHeader) };
-        hdr.magic.store(AUDIO_RING_MAGIC, Ordering::Relaxed);
-        hdr.version.store(RING_VERSION, Ordering::Relaxed);
-        hdr.sample_rate_hz
-            .store(OUTPUT_SAMPLE_RATE_HZ, Ordering::Relaxed);
-        hdr.channels.store(OUTPUT_CHANNELS, Ordering::Relaxed);
-        hdr.capacity_frames
-            .store(capacity_frames as u32, Ordering::Relaxed);
-        hdr.write_frame.store(0, Ordering::Relaxed);
-        hdr.read_frame.store(0, Ordering::Relaxed);
-        hdr.origin_us.store(0, Ordering::Release);
+        let capacity_frames = (region.len() - HEADER_BYTES) / Self::FRAME_BYTES;
+        let capacity_frames = capacity_frames.min(u32::MAX as usize);
+        region.write32(MAGIC, AUDIO_RING_MAGIC);
+        region.write32(VERSION, RING_VERSION);
+        region.write32(SAMPLE_RATE_HZ, OUTPUT_SAMPLE_RATE_HZ);
+        region.write32(CHANNELS, OUTPUT_CHANNELS);
+        region.write32(CAPACITY_FRAMES, capacity_frames as u32);
+        region.write64(WRITE_FRAME, 0);
+        region.write64(READ_FRAME, 0);
+        region.store_release64(ORIGIN_US, 0);
         Some(Self {
-            base,
+            region,
             capacity_frames,
         })
     }
 
-    pub unsafe fn attach(base: *mut u8, len: usize) -> Option<Self> {
-        if base.is_null() || len < MIN_RING_BYTES || !(base as usize).is_multiple_of(64) {
-            return None;
-        }
-        let hdr = unsafe { &*(base as *const AudioRingHeader) };
-        if hdr.magic.load(Ordering::Acquire) != AUDIO_RING_MAGIC
-            || hdr.version.load(Ordering::Acquire) != RING_VERSION
+    pub fn attach(region: Mmio) -> Option<Self> {
+        use audio::*;
+        if !holds(&region, MIN_RING_BYTES)
+            || region.load_acquire32(MAGIC) != AUDIO_RING_MAGIC
+            || region.load_acquire32(VERSION) != RING_VERSION
         {
             return None;
         }
-        let cap = hdr.capacity_frames.load(Ordering::Acquire) as usize;
-        if cap == 0 || cap.checked_mul(Self::FRAME_BYTES)? > len - 64 {
-            return None;
-        }
-        Some(Self {
-            base,
-            capacity_frames: cap,
+        let capacity_frames = region.load_acquire32(CAPACITY_FRAMES) as usize;
+        let bytes = capacity_frames.checked_mul(Self::FRAME_BYTES)?;
+        let fits = capacity_frames != 0 && bytes <= region.len() - HEADER_BYTES;
+        fits.then_some(Self {
+            region,
+            capacity_frames,
         })
     }
 
-    fn header(&self) -> &AudioRingHeader {
-        unsafe { &*(self.base as *const AudioRingHeader) }
+    fn between(&self, written: u64, read: u64) -> usize {
+        written
+            .saturating_sub(read)
+            .min(self.capacity_frames as u64) as usize
     }
 
     pub fn readable_frames(&self) -> usize {
-        let hdr = self.header();
-        let w = hdr.write_frame.load(Ordering::Acquire);
-        let r = hdr.read_frame.load(Ordering::Acquire);
-        w.saturating_sub(r).min(self.capacity_frames as u64) as usize
+        let written = self.region.load_acquire64(audio::WRITE_FRAME);
+        let read = self.region.load_acquire64(audio::READ_FRAME);
+        self.between(written, read)
     }
 
     pub fn writable_frames(&self) -> usize {
@@ -652,108 +582,57 @@ impl AudioRing {
     }
 
     pub fn next_pts_us(&self) -> i64 {
-        let hdr = self.header();
-        let read = hdr.read_frame.load(Ordering::Relaxed);
-        hdr.origin_us
-            .load(Ordering::Acquire)
-            .saturating_add(Self::frames_to_us(read))
+        let read = self.region.read64(audio::READ_FRAME);
+        let origin = self.region.load_acquire64(audio::ORIGIN_US) as i64;
+        origin.saturating_add(Self::frames_to_us(read))
+    }
+
+    fn places(&self, from: u64, n: usize) -> impl Iterator<Item = usize> {
+        let (start, first) = split(from, self.capacity_frames, n);
+        let frames = (start..start + first).chain(0..n - first);
+        frames.map(|frame| HEADER_BYTES + frame * Self::FRAME_BYTES)
     }
 
     pub fn write_stereo_i16(&self, src: &[i16], pts_us: u64) -> usize {
-        let want_frames = src.len() / 2;
-        if want_frames == 0 {
-            return 0;
-        }
-        let hdr = self.header();
-        let w = hdr.write_frame.load(Ordering::Relaxed);
-        let r = hdr.read_frame.load(Ordering::Acquire);
-        let used = w.saturating_sub(r).min(self.capacity_frames as u64) as usize;
-        let free = self.capacity_frames.saturating_sub(used);
-        let n = want_frames.min(free);
+        let (frames, _) = src.as_chunks::<2>();
+        let written = self.region.read64(audio::WRITE_FRAME);
+        let read = self.region.load_acquire64(audio::READ_FRAME);
+        let free = self.capacity_frames - self.between(written, read);
+        let n = frames.len().min(free);
         if n == 0 {
             return 0;
         }
-        let bytes = unsafe {
-            core::slice::from_raw_parts(src.as_ptr() as *const u8, n * Self::FRAME_BYTES)
-        };
-        let off = ((w as usize) % self.capacity_frames) * Self::FRAME_BYTES;
-        let cap_bytes = self.capacity_frames * Self::FRAME_BYTES;
-        let first = bytes.len().min(cap_bytes - off);
-        unsafe {
-            volatile_copy_to(self.base.add(64 + off), &bytes[..first]);
-            if bytes.len() > first {
-                volatile_copy_to(self.base.add(64), &bytes[first..]);
-            }
+        for (at, [left, right]) in self.places(written, n).zip(frames) {
+            let frame = u32::from(*left as u16) | u32::from(*right as u16) << 16;
+            self.region.write32(at, frame.to_le());
         }
-        hdr.origin_us.store(
-            (pts_us as i64).saturating_sub(Self::frames_to_us(w)),
-            Ordering::Relaxed,
-        );
-        hdr.write_frame
-            .store(w.wrapping_add(n as u64), Ordering::Release);
+        let origin = (pts_us as i64).saturating_sub(Self::frames_to_us(written));
+        self.region.store_release64(audio::ORIGIN_US, origin as u64);
+        self.region
+            .store_release64(audio::WRITE_FRAME, written.wrapping_add(n as u64));
         n
     }
 
     pub fn read_stereo_i16(&self, dst: &mut [i16]) -> usize {
-        let want_frames = dst.len() / 2;
-        if want_frames == 0 {
-            return 0;
-        }
-        let hdr = self.header();
-        let w = hdr.write_frame.load(Ordering::Acquire);
-        let r = hdr.read_frame.load(Ordering::Relaxed);
-        let avail = w.saturating_sub(r).min(self.capacity_frames as u64) as usize;
-        let n = want_frames.min(avail);
+        let (frames, _) = dst.as_chunks_mut::<2>();
+        let written = self.region.load_acquire64(audio::WRITE_FRAME);
+        let read = self.region.read64(audio::READ_FRAME);
+        let n = frames.len().min(self.between(written, read));
         if n == 0 {
             return 0;
         }
-        let bytes = unsafe {
-            core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * Self::FRAME_BYTES)
-        };
-        let off = ((r as usize) % self.capacity_frames) * Self::FRAME_BYTES;
-        let cap_bytes = self.capacity_frames * Self::FRAME_BYTES;
-        let first = bytes.len().min(cap_bytes - off);
-        unsafe {
-            volatile_copy_from(&mut bytes[..first], self.base.add(64 + off));
-            if bytes.len() > first {
-                volatile_copy_from(&mut bytes[first..], self.base.add(64));
-            }
+        for (at, frame) in self.places(read, n).zip(frames) {
+            let both = u32::from_le(self.region.read32(at));
+            *frame = [both as i16, (both >> 16) as i16];
         }
-        hdr.read_frame
-            .store(r.wrapping_add(n as u64), Ordering::Release);
+        self.region
+            .store_release64(audio::READ_FRAME, read.wrapping_add(n as u64));
         n
     }
 
     pub fn reset(&self) {
-        let hdr = self.header();
-        let w = hdr.write_frame.load(Ordering::Acquire);
-        hdr.read_frame.store(w, Ordering::Release);
-    }
-}
-
-unsafe fn volatile_copy_to(dst: *mut u8, src: &[u8]) {
-    let mut i = 0;
-    while i + 8 <= src.len() {
-        let word = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
-        unsafe { (dst.add(i) as *mut u64).write_unaligned(word) };
-        i += 8;
-    }
-    while i < src.len() {
-        unsafe { dst.add(i).write_volatile(src[i]) };
-        i += 1;
-    }
-}
-
-unsafe fn volatile_copy_from(dst: &mut [u8], src: *const u8) {
-    let mut i = 0;
-    while i + 8 <= dst.len() {
-        let word = unsafe { (src.add(i) as *const u64).read_unaligned() };
-        dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
-        i += 8;
-    }
-    while i < dst.len() {
-        dst[i] = unsafe { src.add(i).read_volatile() };
-        i += 1;
+        let written = self.region.load_acquire64(audio::WRITE_FRAME);
+        self.region.store_release64(audio::READ_FRAME, written);
     }
 }
 
@@ -1223,13 +1102,15 @@ pub fn resample_to_48k_stereo_i16(
 mod tests {
     use super::*;
 
-    #[repr(C, align(64))]
-    struct AlignedBuf<const N: usize>([u8; N]);
+    fn until(done: impl Fn() -> bool) {
+        while !done() {
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn bitstream_ring_wraparound_and_eos() {
-        let mut backing = Box::new(AlignedBuf([0u8; 65536]));
-        let ring = unsafe { BitstreamRing::init(backing.0.as_mut_ptr(), 65536).unwrap() };
+        let ring = BitstreamRing::init(test_region(65536)).unwrap();
         let cap = ring.capacity();
         assert_eq!(cap, 65536 - 64);
 
@@ -1256,9 +1137,7 @@ mod tests {
         assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 1920, 1080).unwrap() >= 25);
         assert!(VideoPool::required_frame_bits(PixelFmt::Bgra8888, 3840, 2160).unwrap() >= 27);
 
-        let mut backing = Box::new(AlignedBuf([0u8; 65536]));
-        let pool =
-            unsafe { VideoPool::init(backing.0.as_mut_ptr(), 65536, PixelFmt::Bgra8888).unwrap() };
+        let pool = VideoPool::init(test_region(65536), PixelFmt::Bgra8888).unwrap();
 
         let y = [149u8; 16];
         let u = [43u8; 4];
@@ -1327,6 +1206,164 @@ mod tests {
         assert_eq!(nv12.len(), 24);
         assert_eq!(&nv12[..16], &y);
         assert_eq!(&nv12[16..], &[43, 21, 43, 21, 43, 21, 43, 21]);
+    }
+
+    #[test]
+    fn bytes_reach_the_other_side_in_order_and_a_seek_drops_the_old_ones() {
+        const LEN: u64 = 150_000;
+        let shared = test_region(MIN_RING_BYTES);
+        let (ring, theirs) = (
+            BitstreamRing::init(shared).unwrap(),
+            BitstreamRing::attach(shared).unwrap(),
+        );
+        let byte_at = |at: u64| (at % 251) as u8;
+        let writer = std::thread::spawn(move || {
+            let (mut at, mut restarts) = (0, 0);
+            while at < LEN || restarts == 0 {
+                if let Some((asked, offset)) = ring.asked() {
+                    ring.restart(asked);
+                    (at, restarts) = (offset, restarts + 1);
+                }
+                let chunk: Vec<u8> = (at..LEN.min(at + 9_001)).map(byte_at).collect();
+                at += ring.write(&chunk) as u64;
+                std::thread::yield_now();
+            }
+            ring.set_eos(true);
+        });
+        let take = |from: u64, to: u64| {
+            let (mut at, mut chunk) = (from, vec![0; 7_001]);
+            while at < to {
+                let want = chunk.len().min((to - at) as usize);
+                let n = theirs.read(&mut chunk[..want]);
+                assert!((at..).zip(&chunk[..n]).all(|(at, b)| *b == byte_at(at)));
+                at += n as u64;
+                std::thread::yield_now();
+            }
+        };
+        take(0, 100_000);
+        theirs.ask(60_000);
+        assert_eq!(theirs.read(&mut [0; 8]), 0, "nothing of before the seek");
+        until(|| theirs.answered());
+        take(60_000, LEN);
+        writer.join().unwrap();
+        assert!(theirs.is_eos() && theirs.readable() == 0);
+    }
+
+    #[test]
+    fn frames_and_sound_reach_the_other_side_whole() {
+        const FRAMES: u64 = 40;
+        let (video, sound) = (test_region(65536), test_region(MIN_RING_BYTES));
+        let pool = VideoPool::init(video, PixelFmt::Nv12).unwrap();
+        let ring = AudioRing::init(sound).unwrap();
+        let writer = std::thread::spawn(move || {
+            for frame in 1..=FRAMES {
+                until(|| pool.has_room());
+                let pixels = vec![frame as u8; 96];
+                pool.publish_frame(frame * 40_000, 8, 8, 8, PixelFmt::Nv12, &pixels);
+                let samples = vec![frame as i16 - 20; 1_920 * 2];
+                until(|| ring.writable_frames() >= 1_920);
+                let written = ring.write_stereo_i16(&samples, frame * 40_000);
+                assert_eq!(written, 1_920);
+            }
+        });
+        let pool = VideoPool::attach(video).unwrap();
+        let ring = AudioRing::attach(sound).unwrap();
+        let (mut pixels, mut samples) = (Vec::new(), vec![0; 1_920 * 2]);
+        for frame in 1..=FRAMES {
+            until(|| pool.next_pts_us().is_some());
+            let meta = pool.take_next(&mut pixels).unwrap();
+            assert_eq!((meta.seq, meta.pts_us), (frame, frame * 40_000));
+            assert_eq!(pixels, vec![frame as u8; 96]);
+            until(|| ring.readable_frames() >= 1_920);
+            assert_eq!(ring.next_pts_us(), frame as i64 * 40_000);
+            assert_eq!(ring.read_stereo_i16(&mut samples), 1_920);
+            assert!(samples.iter().all(|s| *s == frame as i16 - 20));
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_ring_that_does_not_fit_its_memory_is_refused() {
+        assert!(BitstreamRing::init(test_region(MIN_RING_BYTES - 64)).is_none());
+        assert!(AudioRing::init(test_region(MIN_RING_BYTES - 64)).is_none());
+        assert!(VideoPool::init(test_region(4032), PixelFmt::Nv12).is_none());
+        let crooked = test_region(1 << 17).part(32, 1 << 16).unwrap();
+        assert!(BitstreamRing::init(crooked).is_none());
+        let shared = test_region(MIN_RING_BYTES);
+        assert!(BitstreamRing::attach(shared).is_none(), "nobody made one");
+        BitstreamRing::init(shared).unwrap();
+        for capacity in [0, MIN_RING_BYTES as u32 - 63, u32::MAX] {
+            shared.write32(bitstream::CAPACITY, capacity);
+            assert!(BitstreamRing::attach(shared).is_none(), "{capacity} bytes");
+        }
+        AudioRing::init(shared).unwrap();
+        assert!(BitstreamRing::attach(shared).is_none(), "another ring");
+        for frames in [0, (MIN_RING_BYTES as u32 - 64) / 4 + 1, u32::MAX] {
+            shared.write32(audio::CAPACITY_FRAMES, frames);
+            assert!(AudioRing::attach(shared).is_none(), "{frames} frames");
+        }
+        VideoPool::init(shared, PixelFmt::Nv12).unwrap();
+        for (word, lie) in [
+            (pool::SLOT_COUNT, 1),
+            (pool::SLOT_COUNT, 9),
+            (pool::SLOT_BYTES, 64),
+            (pool::SLOT_BYTES, 129),
+            (pool::SLOT_BYTES, u32::MAX - 63),
+            (pool::PIXEL_FORMAT, 3),
+        ] {
+            let was = shared.read32(word);
+            shared.write32(word, lie);
+            assert!(VideoPool::attach(shared).is_none(), "{word}: {lie}");
+            shared.write32(word, was);
+        }
+        assert!(VideoPool::attach(shared).is_some());
+    }
+
+    #[test]
+    fn a_peer_that_lies_in_every_word_gets_nowhere() {
+        let mut x = 7u64;
+        let mut lie = || {
+            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(11);
+            match x >> 61 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1 << 63,
+                3 => x >> 40,
+                _ => x.rotate_left(23),
+            }
+        };
+        let shared = test_region(1 << 16);
+        let mut bytes = vec![0; 70_000];
+        let mut samples = vec![0; 40_000];
+        for _ in 0..4_000 {
+            let ring = BitstreamRing::init(shared).unwrap();
+            (0..8).for_each(|word| shared.write64(word * 8, lie()));
+            assert!(ring.readable() <= ring.capacity() && ring.writable() <= ring.capacity());
+            assert!(ring.write(&bytes) <= ring.capacity());
+            (0..8).for_each(|word| shared.write64(word * 8, lie()));
+            assert!(ring.read(&mut bytes) <= ring.capacity());
+            ring.ask(lie());
+            let _ = (ring.asked(), ring.is_eos(), ring.input_len());
+
+            let audio = AudioRing::init(shared).unwrap();
+            (0..8).for_each(|word| shared.write64(word * 8, lie()));
+            assert!(audio.write_stereo_i16(&samples, lie()) <= samples.len() / 2);
+            assert!(audio.read_stereo_i16(&mut samples) <= samples.len() / 2);
+            let _ = (audio.next_pts_us(), audio.writable_frames());
+
+            let pool = VideoPool::init(shared, PixelFmt::Nv12).unwrap();
+            (0..8).for_each(|word| shared.write64(word * 8, lie()));
+            for index in 0..pool.slot_count() {
+                let at = pool.slot(index);
+                (0..8).for_each(|word| shared.write64(at + word * 8, lie()));
+            }
+            let _ = (pool.has_room(), pool.next_pts_us());
+            pool.publish_frame(lie(), 8, 8, 8, PixelFmt::Nv12, &[1; 96]);
+            if let Some(meta) = pool.take_next(&mut bytes) {
+                assert!(meta.data_len <= pool.max_payload_bytes());
+            }
+            bytes.resize(70_000, 0);
+        }
     }
 
     #[test]

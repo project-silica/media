@@ -22,17 +22,20 @@ Capability-native, zero-authority media demuxing and decoding sandbox for Silica
 
 ## Building from Docs
 
-Prerequisites:
-1. Build Silica's native LLVM, C11/C++20 sysroot (`project-silica/mlibc`), and Rust toolchain (`project-silica/rust`) via `./tools/toolchain.sh` (installs `../target/llvm-silica`, `../target/sysroot-amd64-projectsilica-silica`, and links `silica-native`).
+The repository is cloned in a workspace of `project-silica/workshop`, beside `idl`, `kernel`, `system` and `mlibc`, at the commits `workspace.toml` there names (`dev sync media`). The tests make their streams with `ffmpeg`; the codecs are built with `cmake` and `nasm`.
 
 ### Host Unit & Codec Conformance Tests
 ```sh
-RUSTC_WRAPPER="" cargo test --workspace
+cargo test --locked
 ```
 
+`dev test media` runs these and everything else a change must hold.
+
 ### Cross-Compile for Silica (`amd64-projectsilica-silica`)
+`SILICA_CARGO` names the cargo that builds for Silica. It comes with the compiler for Silica, which is in `../target/llvm-silica`, `../target/sysroot-amd64-projectsilica-silica` and the toolchain `silica-native`.
+
 ```sh
-CARGO_TARGET_DIR="$PWD/../target/media" ../tools/silica-cargo.sh build --release --target amd64-projectsilica-silica -p media-decoder -p media-check
+CARGO_TARGET_DIR="$PWD/../target/media" "$SILICA_CARGO" build --locked --release --target amd64-projectsilica-silica -p media-decoder -p media-check
 ```
 
 ### Fuzzing (Host `cargo-fuzz`)

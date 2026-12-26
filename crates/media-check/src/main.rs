@@ -1,4 +1,3 @@
-#![allow(unexpected_cfgs)]
 #[cfg(target_os = "silica")]
 use media_core::av1::decode_avif;
 #[cfg(target_os = "silica")]
@@ -19,7 +18,6 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "silica")]
 use std::fs;
 #[cfg(target_os = "silica")]
-#[cfg(target_os = "silica")]
 fn decode_stream_over_ipc(
     client: &mut session::Client<NativeChannel, CapHandle>,
     bitstream_mem: &OwnedMem,
@@ -33,16 +31,9 @@ fn decode_stream_over_ipc(
         PixelFormat::Nv12 => PixelFmt::Nv12,
         _ => PixelFmt::Bgra8888,
     };
-    let (bitstream_ring, video_pool, audio_ring) = unsafe {
-        (
-            BitstreamRing::init(bitstream_mem.as_mut_ptr(), bitstream_mem.len()),
-            VideoPool::init(video_mem.as_mut_ptr(), video_mem.len(), ring_fmt),
-            AudioRing::init(audio_mem.as_mut_ptr(), audio_mem.len()),
-        )
-    };
-    let bitstream_ring = bitstream_ring.ok_or("bitstream ring")?;
-    let video_pool = video_pool.ok_or("video pool")?;
-    let audio_ring = audio_ring.ok_or("audio ring")?;
+    let bitstream_ring = BitstreamRing::init(bitstream_mem.region()).ok_or("bitstream ring")?;
+    let video_pool = VideoPool::init(video_mem.region(), ring_fmt).ok_or("video pool")?;
+    let audio_ring = AudioRing::init(audio_mem.region()).ok_or("audio ring")?;
     bitstream_ring.set_input_len(Some(data.len() as u64));
 
     let bs_cap = bitstream_mem.derive_frame(true).ok_or("derive bitstream")?;
@@ -162,7 +153,8 @@ fn main() {
             let pack_cap =
                 CapHandle::derive(grant_slot(0), rights::READ, 0).expect("derive media-pack frame");
             let mem = PeerMem::map(pack_cap, false).expect("map media-pack frame");
-            let raw = unsafe { core::slice::from_raw_parts(mem.as_ptr(), mem.len()) };
+            let mut raw = vec![0; mem.len()];
+            mem.region().read_bytes(0, &mut raw);
             assert!(
                 raw.len() >= 8 && &raw[0..4] == b"SMPC",
                 "bad media-pack magic"

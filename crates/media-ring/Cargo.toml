@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Shared-memory SPSC rings, queue of video frames, YUV->BGRA/NV12 conversion, and 48 kHz stereo PCM resampler for Silica media."
+
+[dependencies]
+silica-native = { path = "../../../system/native" }
+
+[lints]
+workspace = true
